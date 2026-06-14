@@ -76,7 +76,7 @@ Notes:
 
 ### Example response streams
 
-**Artifact with no dependencies (`deps` omitted):**
+**Artifact with no dependencies:**
 
 ```
 info "resolving madler/zlib@v1.3.1 (arch=amd64, os=linux)"
