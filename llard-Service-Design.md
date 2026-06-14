@@ -51,7 +51,7 @@ The runtime model is a llard model behind nginx hash routing. In-progress build 
 
 The runtime has one client request path. nginx provides cross-llard routing. `llard` owns HTTP handling, local build coordination, artifact metadata access, and upload orchestration. The artifact DB stores completed metadata. The Artifact Store stores archive bytes; GHCR is the default backend.
 
-<img width="1024" height="576" alt="Image" src="https://github.com/user-attachments/assets/58a0638f-a81b-42ad-abb1-d7df047094e7" />
+<img width="512" height="288" alt="Image" src="https://github.com/user-attachments/assets/58a0638f-a81b-42ad-abb1-d7df047094e7" />
 
 Completed artifact lookup always happens before local building-entry lookup. After `artifact.Put` succeeds, the local entry serves requests that were already waiting. New requests resolve through completed artifact metadata in the artifact DB.
 
