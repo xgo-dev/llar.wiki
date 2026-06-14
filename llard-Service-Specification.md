@@ -1,5 +1,3 @@
-This document specifies the externally observable contract of the `llard` HTTP service: its request/response format and the guarantees a client may rely on. It does not describe internal mechanisms.
-
 ## GET artifact
 
 ### Request
