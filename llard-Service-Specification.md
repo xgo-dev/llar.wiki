@@ -55,7 +55,7 @@ error "build failed: missing dependency pnggroup/libpng"
 Reports a successfully resolved/built artifact, including its location and (optionally) its dependency graph.
 
 ```text
-artifact {"id": "<module-id>", "type": "zip | tar.gz | ...", "source": {"type": "<artifact-source-type>", "url": "<artifact-binary-download-url>"}, "deps": ["<dep-module-id1>", "<dep-module-id2>", ...]}
+artifact {"id": "<module-id>", "type": "zip | tar.gz | ...", "metadata": "<llar-build-metadata>", "source": {"type": "<artifact-source-type>", "url": "<artifact-binary-download-url>"}, "deps": ["<dep-module-id1>", "<dep-module-id2>", ...]}
 ```
 
 Fields:
@@ -64,6 +64,7 @@ Fields:
 |--------|----------|----------|--------------|
 | `id`   | string   | yes | The module ID of this artifact, in the form `<module>@<version>?<matrix query>` (e.g. `madler/zlib@v1.3.1?arch=amd64&os=linux`). This is the same identifier format used in the request path/query. |
 | `type` | string   | yes | The archive format of the artifact binary, e.g. `"zip"`, `"tar.gz"`. |
+| `metadata` | string | yes | LLAR build metadata, for example `-lz`. |
 | `source` | object | yes | Download source for the artifact binary. |
 | `source.type` | string | yes | Artifact source type, e.g. `"ghcr"`. |
 | `source.url` | string | yes | Download URL for the artifact binary, in the format/archive given by `type`. |
@@ -83,7 +84,7 @@ Notes:
 ```
 info "resolving madler/zlib@v1.3.1 (arch=amd64, os=linux)"
 info "no dependencies required"
-artifact {"id": "madler/zlib@v1.3.1?arch=amd64&os=linux", "type": "tar.gz", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/madler/zlib/blobs/sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}}
+artifact {"id": "madler/zlib@v1.3.1?arch=amd64&os=linux", "type": "tar.gz", "metadata": "-lz", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/madler/zlib/blobs/sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}}
 ```
 
 **Artifact with dependencies:**
@@ -91,9 +92,9 @@ artifact {"id": "madler/zlib@v1.3.1?arch=amd64&os=linux", "type": "tar.gz", "sou
 ```
 info "resolving pnggroup/libpng@v1.6.47 (arch=amd64, os=linux, debug=false)"
 info "dependency required: madler/zlib"
-artifact {"id": "madler/zlib@v1.3.1?arch=amd64&os=linux&debug=false", "type": "tar.gz", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/madler/zlib/blobs/sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}}
+artifact {"id": "madler/zlib@v1.3.1?arch=amd64&os=linux&debug=false", "type": "tar.gz", "metadata": "-lz", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/madler/zlib/blobs/sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"}}
 info "compiling libpng..."
-artifact {"id": "pnggroup/libpng@v1.6.47?arch=amd64&os=linux&debug=false", "type": "tar.gz", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/pnggroup/libpng/blobs/sha256:486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"}, "deps": ["madler/zlib@v1.3.1?arch=amd64&os=linux&debug=false"]}
+artifact {"id": "pnggroup/libpng@v1.6.47?arch=amd64&os=linux&debug=false", "type": "tar.gz", "metadata": "-lpng", "source": {"type": "ghcr", "url": "https://ghcr.io/v2/llar-artifacts/pnggroup/libpng/blobs/sha256:486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"}, "deps": ["madler/zlib@v1.3.1?arch=amd64&os=linux&debug=false"]}
 ```
 
 **Error response:**
