@@ -76,4 +76,4 @@ Installer:
 | --- | --- |
 | missing `.llar/metadata.json` | no LLAR metadata |
 | invalid `.llar/metadata.json` | cannot decode metadata |
-| missing `metadata` | cannot populate `.cache.json` |
+| missing `metadata` | cannot determine this artifact's usage information, such as include paths and libraries, for the selected matrix |
