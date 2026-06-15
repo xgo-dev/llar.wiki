@@ -51,31 +51,43 @@ Authorization: Bearer Qq==
 For `madler/zlib@v1.3.1`:
 
 ```text
-package = ghcr.io/<owner>/madler/zlib
+package = ghcr.io/llar-artifacts/madler/zlib
 tag     = v1.3.1
-matrix  = org.llar.matrix = <MatrixStr>
+matrix  = org.llar.matrix = amd64-linux
 blob    = artifact.tar.gz
 ```
 
 OCI layout:
 
 ```text
-ghcr.io/<owner>/madler/zlib:v1.3.1
+ghcr.io/llar-artifacts/madler/zlib:v1.3.1
   OCI image index
     manifest entry
       annotations:
-        org.llar.matrix = <MatrixStr>
+        org.llar.matrix = amd64-linux
       platform:
-        os           = <os>
-        architecture = <arch>
+        os           = linux
+        architecture = amd64
       image manifest
         layer
           media type = application/vnd.oci.image.layer.v1.tar+gzip
           content    = artifact.tar.gz
+          digest     = sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+    manifest entry
+      annotations:
+        org.llar.matrix = arm64-darwin
+      platform:
+        os           = darwin
+        architecture = arm64
+      image manifest
+        layer
+          media type = application/vnd.oci.image.layer.v1.tar+gzip
+          content    = artifact.tar.gz
+          digest     = sha256:486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7
 ```
 
-Returned artifact URL:
+Returned artifact URL for `amd64-linux`:
 
 ```text
-https://ghcr.io/v2/<owner>/madler/zlib/blobs/sha256:<digest>
+https://ghcr.io/v2/llar-artifacts/madler/zlib/blobs/sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
 ```
