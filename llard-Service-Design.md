@@ -55,10 +55,6 @@ nginx provides cross-llard routing. `llard` owns HTTP handling, local build coor
 
 Completed artifact lookup happens before local build-entry lookup. After `artifact.Put`, waiting requests use the local result; new requests use the artifact DB.
 
-## API Specification
-
-[llard-Service-Specification](https://github.com/xgo-dev/llar/wiki/llard-Service-Specification)
-
 ## llard Module Specification
 
 `llard` has one HTTP entrypoint and three internal submodules:
@@ -245,10 +241,6 @@ func NewGHCR(cfg GHCRConfig) Uploader
 `Options.Type` is the archive type. The default archive type is `tar.gz`.
 
 `upload` computes checksum and size, uploads bytes, and returns the download URL. Artifact DB writes and build state remain outside this module.
-
-### GHCR Artifact Store Layout
-
-GHCR is the default Artifact Store backend. Its OCI layout is defined in [GHCR Artifact Store](./2026-06-15-ghcr-artifact-store.md).
 
 ## User Stories
 
