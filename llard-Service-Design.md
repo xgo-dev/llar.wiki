@@ -2,13 +2,13 @@
 
 ## Background
 
-LLAR is a cloud-based multi-language package manager built with XGo. It manages C/C++ and other native libraries through declarative formula files. A formula describes how to resolve dependencies and how to build a library.
+LLAR is a cloud-based multi-language package manager built with XGo. It manages native libraries through declarative formula files.
 
-`llar make` is the existing build command. It resolves the requested module, loads formulas, resolves dependencies, builds dependencies before dependents, runs formula build hooks, and records build results in LLAR's local cache.
+`llar make` resolves formulas and dependencies, builds dependencies before dependents, runs build hooks, and records results in LLAR's local cache.
 
-`llar install` adds a prebuilt artifact path for the same package manager. In the `llard` design, the client is only a protocol wrapper: it sends one artifact request for one `module@version` plus matrix selection, consumes the command JSON line response stream, downloads the returned artifact set, and writes local install directories and `.cache.json` entries.
+`llar install` adds a prebuilt artifact path. The client sends one artifact request for one `module@version` plus matrix selection. The response returns the artifact set.
 
-Dependency resolution, dependency artifact reuse, and dependency artifact return move to the llard-side LLAR build path. `llard` runs `llar make`; Builder resolves dependencies, checks local cache, checks completed artifact records, downloads dependency artifacts when available, and builds missing dependencies locally when needed.
+Dependency resolution moves to the llard-side LLAR build path. `llard` runs `llar make`; Builder checks local cache, completed artifact records, then local build.
 
 Cloud build is the remote artifact path:
 
@@ -20,7 +20,7 @@ llar install
 request -> llard -> artifact or error
 ```
 
-`llard` is an HTTP server for one artifact request path. `GET /v1/artifacts/<module>@<version>?<matrix query>` performs artifact lookup, waits for an active local build when one exists, or starts a new local build when the artifact is missing.
+`llard` serves one artifact request path: `GET /v1/artifacts/<module>@<version>?<matrix query>`.
 
 ## Goal
 
@@ -36,28 +36,32 @@ The architecture provides:
 - persistent storage for completed artifact records and artifact bytes;
 - canonical completed artifact selection through `artifact.Store.Put`.
 
-The runtime model is a llard model behind nginx hash routing. In-progress build state is memory-local to a llard. Completed artifact records are stored in the artifact database. Artifact bytes are stored in the Artifact Store. GHCR is the default Artifact Store backend.
+In-progress build state is memory-local to a llard. Completed records live in the artifact database. Artifact bytes live in the Artifact Store.
 
 ## Concepts
 
 | Concept | Meaning |
 | --- | --- |
-| GHCR | GitHub Container Registry. GHCR is the default backend for the Artifact Store, not a hard dependency of the llard architecture. |
-| Artifact | A completed LLAR build result for one module, version, and matrix. The record contains download URL, archive type, and checksum. LLAR build metadata lives inside the archive at `.llar/metadata.json`. |
-| llard | The cloud build service behind nginx hash routing. A llard handles `GET /v1/artifacts/<module>@<version>?<matrix query>`, shares in-progress work within the process, runs remote builds for cache misses, uploads archives, and records completed artifacts. |
-| Builder cloud mode | The llard-side `llar make` mode that resolves dependencies and uses completed artifact records as an additional cache source before local builds. |
+| GHCR | Default Artifact Store backend. |
+| Artifact | Completed build record: URL, archive type, and checksum. Build metadata lives in `.llar/metadata.json` inside the archive. |
+| llard | HTTP build service behind nginx hash routing. |
+| Builder cloud mode | llard-side `llar make` mode that can reuse completed artifact records. |
 
 ## Data Flow Architecture
 
-The runtime has one client request path. nginx provides cross-llard routing. `llard` owns HTTP handling, local build coordination, artifact record access, and upload orchestration. The artifact DB stores completed artifact records. The Artifact Store stores archive bytes; GHCR is the default backend.
+nginx provides cross-llard routing. `llard` owns HTTP handling, local build coordination, artifact records, and upload orchestration.
 
 <img width="1024" height="576" alt="Image" src="https://github.com/user-attachments/assets/58a0638f-a81b-42ad-abb1-d7df047094e7" />
 
-Completed artifact lookup always happens before local building-entry lookup. After `artifact.Put` succeeds, the local entry serves requests that were already waiting. New requests resolve through completed artifact records in the artifact DB.
+Completed artifact lookup happens before local build-entry lookup. After `artifact.Put`, waiting requests use the local result; new requests use the artifact DB.
+
+## API Specification
+
+[llard-Service-Specification](https://github.com/xgo-dev/llar/wiki/llard-Service-Specification)
 
 ## llard Module Specification
 
-`llard` has one HTTP entrypoint and three internal submodules. The entrypoint wires HTTP to the service modules. The submodules own build coordination, completed artifact records, and artifact upload.
+`llard` has one HTTP entrypoint and three internal submodules:
 
 ```text
 cmd/llard
@@ -68,7 +72,7 @@ cmd/llard
 
 ### cmd/llard
 
-`cmd/llard` is HTTP glue. It starts Gin, registers `GET /v1/artifacts/<module>@<version>`, parses module name, version, and matrix query, calls `internal/build`, and writes the command JSON line response.
+`cmd/llard` is HTTP glue. It registers `GET /v1/artifacts/<module>@<version>`, parses the request, calls `internal/build`, and writes the command JSON line response.
 
 `cmd/llard` adapts raw build output into public `info` command lines. Response encoding stays at the HTTP boundary.
 
@@ -139,13 +143,21 @@ non-nil
 
 ### Builder Cloud Mode
 
-Dependency handling belongs inside the llard-side LLAR build path. When the llard runs `llar make`, Builder resolves dependencies, checks local cache, checks completed artifact records, downloads dependency artifacts when available, and builds missing dependencies locally when needed.
+Builder cloud mode keeps dependency handling inside the LLAR build path.
 
-This is not a global dependency build lock. The same dependency may be built more than once when two root builds need it at the same time, either on the same llard instance or on different llard instances. After a local dependency build finishes, Builder uploads the candidate artifact and calls `artifact.Store.Put`. Builder must use the artifact returned by `Put`; if another build already stored an artifact for the same dependency key, the returned stored artifact replaces the local candidate for the rest of the build.
+Rules:
+
+- check local cache first;
+- check completed artifact records second;
+- build locally on miss;
+- commit produced artifacts through `artifact.Store.Put`;
+- use the artifact returned by `Put`.
+
+Duplicate dependency builds are allowed.
 
 ### internal/artifact
 
-`internal/artifact` owns completed artifact records. Upload, download, unpack, checksum calculation, local build coordination, and HTTP handling are owned by other modules.
+`internal/artifact` owns completed artifact records. It does not upload, download, unpack, checksum, coordinate builds, or handle HTTP.
 
 ```go
 package artifact
@@ -197,7 +209,7 @@ database write/read failure
   return error
 ```
 
-Callers must use the artifact returned by `Put`. They must not continue with a locally produced candidate if `Put` returns an already stored artifact. This is true even when the local candidate has a different checksum. The first stored artifact is the canonical completed artifact for that key.
+Callers use the artifact returned by `Put`. The first stored artifact is canonical, even when a later local candidate has a different checksum.
 
 ### internal/upload
 
@@ -230,15 +242,19 @@ type GHCRConfig struct {
 func NewGHCR(cfg GHCRConfig) Uploader
 ```
 
-`Options.Type` is the archive type. The default archive type is `tar.gz`. `upload` computes checksum and size, uploads bytes, and returns the download URL. Artifact DB writes and build state remain outside the upload module. `build` writes `.llar/metadata.json` into the archive, combines upload URL, archive type, and checksum into a candidate `artifact.Artifact`, then calls `artifact.Store.Put`.
+`Options.Type` is the archive type. The default archive type is `tar.gz`.
 
-`llar install` selects download behavior from the artifact URL. For example, URLs under `ghcr.io` use GHCR download handling, including the required `Authorization` header. The protocol does not carry a separate artifact source field.
+`upload` computes checksum and size, uploads bytes, and returns the download URL. Artifact DB writes and build state remain outside this module.
+
+### GHCR Artifact Store Layout
+
+GHCR is the default Artifact Store backend. Its OCI layout is defined in [GHCR Artifact Store](./2026-06-15-ghcr-artifact-store.md).
 
 ## User Stories
 
 ### Request Routing
 
-All artifact requests enter through nginx. nginx hashes the request identity and routes requests for the same module, version, and matrix query to the same healthy llard. llard-local build sharing depends on this routing affinity. If the selected llard becomes unhealthy, later requests may reach another llard instance; that llard checks the artifact DB before starting a build.
+nginx hash-routes the same module, version, and matrix query to the same healthy llard. Fallback llards check the artifact DB before building.
 
 ```mermaid
 sequenceDiagram
@@ -253,9 +269,7 @@ sequenceDiagram
 
 ### 1. Install Artifacts That Already Exist
 
-The user runs `llar install <target>`. The client sends one artifact request with the selected matrix. It does not resolve dependency graphs or submit dependency jobs.
-
-After routing, the llard checks completed artifact records first. If the artifact exists, the llard returns an `artifact` message with `Artifact.URL`. The client chooses download handling from the URL, downloads from the Artifact Store, verifies checksum, extracts into the LLAR install directory, reads `.llar/metadata.json`, and writes `.cache.json`.
+If the completed artifact exists, llard returns an `artifact` message. The client downloads, verifies, extracts, reads `.llar/metadata.json`, and writes `.cache.json`.
 
 ```mermaid
 sequenceDiagram
@@ -274,9 +288,7 @@ sequenceDiagram
 
 ### 2. Build A Missing Artifact
 
-The client sends the same GET request. The llard checks the artifact DB and misses. If no local build entry exists for the artifact key, the llard creates one and starts a build. The build runs the LLAR build path, uploads the archive to the Artifact Store, and writes the completed artifact record through `artifact.Store.Put`.
-
-After `Put` succeeds for the root and collected dependencies, all waiting requests receive `artifact` messages containing the ordered artifact set. The client then downloads every artifact directly from the Artifact Store.
+On artifact DB miss, llard joins or starts a local build. The build uploads archives, stores completed records, and returns the ordered artifact set.
 
 ```mermaid
 sequenceDiagram
@@ -300,7 +312,7 @@ sequenceDiagram
 
 ### 3. Dependencies During llard Build
 
-The client still sends one root artifact request. During that build, `llard` runs the LLAR build path. The Builder resolves dependencies, reuses dependency artifacts when metadata exists, locally builds missing dependencies when needed, and records every dependency artifact needed by the client.
+The client still sends one root request. Builder resolves dependencies and returns every artifact needed by the client.
 
 ```mermaid
 sequenceDiagram
@@ -324,13 +336,11 @@ sequenceDiagram
   Llard->>Llard: "append dependency artifact to result set"
 ```
 
-Duplicate dependency builds are acceptable. `artifact.Store.Put` chooses the canonical completed artifact. If another build already stored the same dependency, Builder uses the artifact returned by `Put`, even when its local candidate has a different checksum. The terminal response still returns the canonical dependency artifact so the client can install it locally.
+Duplicate dependency builds are acceptable. `artifact.Store.Put` chooses the canonical artifact, and Builder returns that artifact to the client.
 
 ### 4. Multiple Clients Ask For The Same Root Artifact
 
-Requests for the same request identity arrive at the same healthy llard. The first request creates the local build entry. Later requests for the same artifact key join that entry instead of starting another root build.
-
-Streaming clients receive `info` output from the local entry. Non-streaming clients wait for the terminal message. The completed artifact record is persisted once through `artifact.Store.Put`; the terminal response contains the same ordered artifact set for all joined clients.
+Requests for the same identity join the same local build entry. All joined clients receive the same ordered artifact set.
 
 ```mermaid
 sequenceDiagram
@@ -355,9 +365,7 @@ sequenceDiagram
 
 ### 5. llard Fails During A Build
 
-If a llard dies or is removed by nginx health checks, in-memory build entries and retained info output are lost. Later requests may reach another llard instance. The fallback llard instance checks the artifact DB first. If the artifact exists, it returns an `artifact` message. If the artifact is still missing, it starts a new build.
-
-Duplicate builds are acceptable in these failure windows. `artifact.Store.Put` is the consistency boundary that prevents completed artifact records from becoming ambiguous.
+If a llard dies, in-memory build entries and retained info output are lost. Fallback llards check the artifact DB first. Duplicate builds are acceptable.
 
 ```mermaid
 sequenceDiagram
