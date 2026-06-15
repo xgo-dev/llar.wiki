@@ -42,7 +42,6 @@ artifact.tar.gz
 | `metadata` | string | yes | LLAR build metadata, same semantic value as `formula.BuildResult.Metadata()`. |
 | `deps` | string[] | no | Artifact dependencies in `module@version` form. |
 
-No `version` field is defined.
 
 ## Path Placeholder
 
@@ -53,7 +52,6 @@ Use `{{.InstallDir}}` for this artifact's install directory inside metadata.
 {{.InstallDir}}/include
 ```
 
-`llar install` expands it to the local install directory before writing `.cache.json`.
 
 ## Rules
 
@@ -68,7 +66,6 @@ Installer:
 - verify and extract the archive;
 - read `.llar/metadata.json`;
 - expand `{{.InstallDir}}`;
-- write metadata into `.cache.json`.
 
 ## Invalid Artifacts
 
