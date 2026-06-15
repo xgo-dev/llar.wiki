@@ -3,18 +3,18 @@
 ## Archive
 
 ```text
-artifact.zip
+artifact.tar.gz
   .llar/
     metadata.json
   ...
 ```
 
-The archive root is the artifact install directory. `.llar/` is reserved for LLAR files. Other files are package payload.
+The default archive type is `tar.gz`. The archive root is the artifact install directory. `.llar/` is reserved for LLAR files. Other files are package payload.
 
 C/C++ example:
 
 ```text
-artifact.zip
+artifact.tar.gz
   .llar/
     metadata.json
   include/
@@ -77,4 +77,3 @@ Installer:
 | missing `.llar/metadata.json` | no LLAR metadata |
 | invalid `.llar/metadata.json` | cannot decode metadata |
 | missing `metadata` | cannot populate `.cache.json` |
-
