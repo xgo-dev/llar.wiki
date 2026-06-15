@@ -26,6 +26,20 @@ artifact.tar.gz
       zlib.pc
 ```
 
+## GHCR Storage
+
+GHCR stores the artifact archive as an OCI layer.
+
+```text
+package = ghcr.io/<owner>/<module>
+tag     = <version>
+layer   = artifact.tar.gz
+```
+
+The matrix is stored as OCI metadata on the artifact manifest. The artifact download URL points to the archive blob.
+
+`llar install` detects GHCR downloads from the URL host and uses GHCR download handling, including the required `Authorization` header.
+
 ## `.llar/metadata.json`
 
 ```json
@@ -42,6 +56,7 @@ artifact.tar.gz
 | `metadata` | string | yes | LLAR build metadata, same semantic value as `formula.BuildResult.Metadata()`. |
 | `deps` | string[] | no | Artifact dependencies in `module@version` form. |
 
+No `version` field is defined.
 
 ## Path Placeholder
 
@@ -52,6 +67,7 @@ Use `{{.InstallDir}}` for this artifact's install directory inside metadata.
 {{.InstallDir}}/include
 ```
 
+`llar install` expands it to the local install directory before writing `.cache.json`.
 
 ## Rules
 
@@ -66,6 +82,7 @@ Installer:
 - verify and extract the archive;
 - read `.llar/metadata.json`;
 - expand `{{.InstallDir}}`;
+- write metadata into `.cache.json`.
 
 ## Invalid Artifacts
 
