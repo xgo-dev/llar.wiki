@@ -1,4 +1,4 @@
-# llar Cloud Design
+# llar Cloud Build llard Architecture
 
 ## Background
 
@@ -237,6 +237,48 @@ func NewGHCR(cfg GHCRConfig) Uploader
 `Options.Type` is the archive type. The default archive type is `tar.gz`. `upload` computes checksum and size, uploads bytes, and returns the download URL. Artifact DB writes and build state remain outside the upload module. `build` writes `.llar/metadata.json` into the archive, combines upload URL, archive type, and checksum into a candidate `artifact.Artifact`, then calls `artifact.Store.Put`.
 
 `llar install` selects download behavior from the artifact URL. For example, URLs under `ghcr.io` use GHCR download handling, including the required `Authorization` header. The protocol does not carry a separate artifact source field.
+
+### GHCR Artifact Store Layout
+
+GHCR stores LLAR artifacts as OCI artifacts. One package stores all versions of one module. One tag stores all matrix variants of one version.
+
+```text
+package = ghcr.io/<owner>/<module>
+tag     = <version>
+matrix  = OCI index manifest annotation org.llar.matrix = <MatrixStr>
+blob    = artifact archive layer
+```
+
+Storage layout:
+
+```text
+ghcr.io/<owner>/<module>:<version>
+  OCI image index
+    manifest entry
+      annotations:
+        org.llar.matrix = <MatrixStr>
+      platform:
+        os           = <os>
+        architecture = <arch>
+      image manifest
+        layer
+          media type = application/vnd.oci.image.layer.v1.tar+gzip
+          content    = artifact.tar.gz
+```
+
+`platform.os` and `platform.architecture` should be filled when the selected matrix has those values. Artifact matching uses `org.llar.matrix`.
+
+The artifact URL points to the archive blob:
+
+```text
+https://ghcr.io/v2/<owner>/<module>/blobs/sha256:<digest>
+```
+
+Public GHCR blob downloads use:
+
+```http
+Authorization: Bearer Qq==
+```
 
 ## User Stories
 
