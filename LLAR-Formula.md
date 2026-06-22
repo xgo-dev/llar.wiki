@@ -240,21 +240,6 @@ capout => {
 out.setMetadata output
 ```
 
-A formula may also compose metadata from dependency build results:
-
-```coffee
-onBuild (ctx, proj, out) => {
-    if len(proj.Deps) > 0 {
-        result, ok := ctx.buildResult(proj.Deps[0])
-        if ok {
-            out.setMetadata result.metadata() + " -lDR"
-            return
-        }
-    }
-    out.setMetadata "-lDR_NO_DEP"
-}
-```
-
 Examples:
 
 ```text
