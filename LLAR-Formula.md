@@ -246,19 +246,30 @@ not `versions.json`.
 ## Matrix
 
 ```coffee
-matrix Matrix{
-    Require: map[string][]string{
-        "arch": {"amd64", "arm64"},
-        "os":   {"linux"},
-    },
-    Options: map[string][]string{
-        "debug": {"false", "true"},
-    },
+matrix require = {
+    "arch": ["amd64", "arm64"],
+    "os": ["linux"],
+    "lang": ["c"],
+}, options = {
+    "debug": ["OFF", "ON"],
+    "tests": ["OFF", "ON"],
 }
 ```
 
-LLAR uses the active matrix string in the build cache key and install
+`require` is propagated to dependencies. `options` belongs to the current
+module. LLAR uses the active matrix string in the build cache key and install
 directory. `ctx.currentMatrix()` returns that string inside build/test hooks.
+
+Use `filter matrix` to remove invalid combinations:
+
+```coffee
+filter matrix => {
+    if matrix.require["os"] == "darwin" && matrix.require["arch"] == "mips" {
+        return false
+    }
+    return true
+}
+```
 
 ## Test
 
