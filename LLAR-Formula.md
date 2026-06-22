@@ -183,15 +183,22 @@ out.setMetadata output
 
 Metadata is package usage information. It is not the dependency list.
 
-## Matrix
+## Target Selection
 
-Formulae do not declare a matrix schema. A formula reads the active matrix in
-the places where it affects dependency selection or build behavior:
+Formulae do not declare a matrix schema. A formula reads the active target
+selection in the places where it affects dependency selection or build
+behavior:
 
 ```coffee
+onRequire (proj, deps) => {
+    if target.options["zlib"] == "ON" {
+        deps.require "madler/zlib", "v1.3.1"
+    }
+}
+
 onBuild (ctx, proj, out) => {
-    debug := matrix.options["debug"]
-    os := matrix.require["os"]
+    debug := target.options["debug"]
+    os := target.require["os"]
 
     if debug == "ON" {
         ...
@@ -202,18 +209,25 @@ onBuild (ctx, proj, out) => {
 }
 ```
 
-`matrix.require` values are propagated to dependencies. `matrix.options`
-values belong to the current module. LLAR tracks the matrix keys that are
-actually read by the formula; keys that are not read are not part of that
-formula's matrix semantics.
+`target.require` contains required build dimensions, such as `os`, `arch`,
+libc, ABI, or toolchain. Required values are propagated through dependency
+resolution. Dependencies build under the same required values, may ignore keys
+they do not read, and must not select conflicting values.
 
-`ctx.currentMatrix()` returns the active matrix string inside build/test hooks.
+`target.options` contains optional feature selections for the current module,
+such as `debug`, `shared`, `zlib`, or `tests`. Options are not global
+requirements. A dependency may read the same option key if it supports that
+option; otherwise the option has no effect on that dependency. It is valid for
+a dependency to share no option keys with its dependent.
 
-`defaultOptions` is the only matrix declaration in a formula. It is an optional
-hint for initialization prebuilds, not a schema:
+LLAR tracks the target keys that are actually read by the formula. Keys that
+are not read are not part of that formula's target selection semantics.
+
+`defaultOptions` declares option defaults for initialization prebuilds. It is
+not a target schema:
 
 ```coffee
-matrix defaultOptions = {
+target defaultOptions = {
     "debug": ["OFF"],
     "tests": ["OFF"],
 }
@@ -222,11 +236,11 @@ matrix defaultOptions = {
 If `defaultOptions` is absent, LLAR does not schedule initialization prebuilds
 for the formula. Requested builds still work normally.
 
-Use `filter matrix` to remove invalid combinations:
+Use `filter target` to remove invalid combinations:
 
 ```coffee
-filter matrix => {
-    if matrix.require["os"] == "darwin" && matrix.require["arch"] == "mips" {
+filter target => {
+    if target.require["os"] == "darwin" && target.require["arch"] == "mips" {
         return false
     }
     return true
