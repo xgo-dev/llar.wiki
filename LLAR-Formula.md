@@ -8,7 +8,7 @@ installed output.
 ```coffee
 id "pnggroup/libpng"  # module id
 
-fromVer "1.0.0"  # formula start version
+fromVer "1.0.0"
 
 onRequire (proj, deps) => {  # extract direct deps from this project
     deps.require "madler/zlib", "v1.2.11"
@@ -185,20 +185,42 @@ Metadata is package usage information. It is not the dependency list.
 
 ## Matrix
 
+Formulae do not declare a matrix schema. A formula reads the active matrix in
+the places where it affects dependency selection or build behavior:
+
 ```coffee
-matrix require = {
-    "arch": ["amd64", "arm64"],
-    "os": ["linux"],
-    "lang": ["c"],
-}, options = {
-    "debug": ["OFF", "ON"],
-    "tests": ["OFF", "ON"],
+onBuild (ctx, proj, out) => {
+    debug := matrix.options["debug"]
+    os := matrix.require["os"]
+
+    if debug == "ON" {
+        ...
+    }
+    if os == "linux" {
+        ...
+    }
 }
 ```
 
-`require` is propagated to dependencies. `options` belongs to the current
-module. `ctx.currentMatrix()` returns the active matrix string inside
-build/test hooks.
+`matrix.require` values are propagated to dependencies. `matrix.options`
+values belong to the current module. LLAR tracks the matrix keys that are
+actually read by the formula; keys that are not read are not part of that
+formula's matrix semantics.
+
+`ctx.currentMatrix()` returns the active matrix string inside build/test hooks.
+
+`defaultOptions` is the only matrix declaration in a formula. It is an optional
+hint for initialization prebuilds, not a schema:
+
+```coffee
+matrix defaultOptions = {
+    "debug": ["OFF"],
+    "tests": ["OFF"],
+}
+```
+
+If `defaultOptions` is absent, LLAR does not schedule initialization prebuilds
+for the formula. Requested builds still work normally.
 
 Use `filter matrix` to remove invalid combinations:
 
