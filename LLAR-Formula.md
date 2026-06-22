@@ -1,35 +1,96 @@
 LLAR Formula
 ====
 
-A formula describes how LLAR handles one module: which module it belongs to,
-which source versions it covers, how direct dependencies are found, how the
-project is built, and what usage information the built package exposes.
+A formula tells LLAR how to build one module. It gives the module id, the
+source versions covered by the formula, the module's direct dependencies, the
+build steps, and the metadata consumers need after the package is installed.
 
-Formula files live under the module's formula directory:
+When LLAR builds `pnggroup/libpng@v1.6.47`, the flow is:
+
+1. Open the formula directory for `pnggroup/libpng`.
+2. Read `versions.json`.
+3. Choose the formula whose `fromVer` is the highest version not greater than
+   `v1.6.47`.
+4. Resolve direct dependencies from `onRequire` and `versions.json`.
+5. Resolve the full module graph with MVS.
+6. Build dependencies before dependents.
+7. Run `onBuild` for each cache miss.
+8. Save the install directory and metadata in LLAR's build cache.
+
+## Formula directory
+
+A formula directory is rooted by module id:
 
 ```text
-owner/repo/
+pnggroup/libpng/
   versions.json
-  Repo_cmp.gox              # optional version comparator
+  *_cmp.gox               # optional version comparator
   1.0.0/
-    Repo_llar.gox           # formula whose fromVer is 1.0.0
+    Libpng_llar.gox       # formula whose fromVer is 1.0.0
   1.5.0/
-    Repo_llar.gox           # formula whose fromVer is 1.5.0
+    Libpng_llar.gox       # formula whose fromVer is 1.5.0
 ```
 
-When building `owner/repo@<version>`, LLAR scans formula files and chooses the
-formula with the highest `fromVer` that is less than or equal to the target
-version. For example, if formulae exist for `1.0.0` and `1.5.0`, then
-`owner/repo@1.7.0` uses the `1.5.0` formula.
+`versions.json` records the module path and a static direct-dependency table:
 
-## Build a package
+```json
+{
+  "path": "pnggroup/libpng",
+  "deps": {
+    "1.0.0": [
+      {"path": "madler/zlib", "version": "v1.2.11"}
+    ]
+  }
+}
+```
+
+The `path` field identifies the module. The `deps` field is keyed by source
+version. Each entry is a direct dependency of that source version.
+
+LLAR uses `versions.json` in two cases:
+
+- If `onRequire` is absent or returns no dependencies, LLAR uses
+  `deps[<target version>]`.
+- If `onRequire` returns a dependency with an empty version, LLAR fills that
+  version from the matching entry in `deps[<target version>]`.
+
+If no matching entry exists for an empty-version dependency, LLAR does not
+invent a version. `versions.json` is dependency metadata for module resolution.
+It is not build output metadata.
+
+## Formula selection
+
+`fromVer` is the first source version served by a formula:
 
 ```coffee
-id "madler/zlib"  # module id
+id "pnggroup/libpng"
 
-fromVer "1.0.0"  # run formula from this version
+fromVer "1.0.0"
+```
 
-onBuild (ctx, proj, out) => {  # build this project
+If a module has formulae at `1.0.0` and `1.5.0`, then
+`pnggroup/libpng@1.7.0` uses the `1.5.0` formula. A target version lower than
+all available `fromVer` values has no matching formula.
+
+By default LLAR compares versions with GNU version comparison. A module can
+provide a `*_cmp.gox` file when its source tags need another ordering:
+
+```coffee
+compareVer (a, b) => {
+    return semver.Compare(a.Version, b.Version)
+}
+```
+
+## Minimal build formula
+
+This is the shape of a package with no dependencies:
+
+```coffee
+id "madler/zlib"
+
+fromVer "1.0.0"
+
+onBuild (ctx, proj, out) => {
     installDir, err := ctx.outputDir()
     if err != nil {
         out.addErr err
@@ -38,6 +99,7 @@ onBuild (ctx, proj, out) => {  # build this project
 
     c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
     c.buildType "Release"
+    c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
 
     err = c.configure()
     if err != nil {
@@ -59,11 +121,15 @@ onBuild (ctx, proj, out) => {  # build this project
 }
 ```
 
-`ctx.SourceDir` is the source checkout. `ctx.outputDir()` is the install
-directory for the current module. Build errors are reported through
-`out.addErr`.
+`ctx.SourceDir` is the source checkout. `ctx.outputDir()` returns the install
+directory for the current module. Build failures are reported through
+`out.addErr`. Consumer metadata is set with `out.setMetadata`.
 
-## Declare direct dependencies
+## Direct dependencies
+
+`onRequire` declares direct dependencies only. LLAR resolves transitive
+dependencies with MVS and builds dependencies before the module that requires
+them.
 
 ```coffee
 id "pnggroup/libpng"
@@ -75,16 +141,9 @@ onRequire (proj, deps) => {
 }
 ```
 
-`onRequire` declares only direct dependencies. LLAR resolves the full graph and
-builds dependencies before dependents.
-
-A module can declare more than one direct dependency:
+A module may declare more than one direct dependency:
 
 ```coffee
-id "test/diamond"
-
-fromVer "1.0.0"
-
 onRequire (proj, deps) => {
     deps.require "test/liba", "1.0.0"
     deps.require "test/libb", "1.0.0"
@@ -92,8 +151,7 @@ onRequire (proj, deps) => {
 ```
 
 A dependency version may be left empty when the formula only knows the module
-name. LLAR can fill the version from `versions.json` when a matching entry
-exists.
+name and `versions.json` has the pinned version for the current target:
 
 ```coffee
 onRequire (proj, deps) => {
@@ -101,46 +159,13 @@ onRequire (proj, deps) => {
 }
 ```
 
-## Parse CMake dependencies
+## Reading project files
+
+`proj.readFile` reads files from the source project. In `onRequire`, this is
+used to discover dependencies from upstream build files. The formula author is
+responsible for mapping upstream package names to LLAR module ids.
 
 ```coffee
-import "strings"
-
-id "towner/cmakereq"
-
-fromVer "1.0.0"
-
-onRequire (proj, deps) => {
-    content, err := proj.readFile("CMakeLists.txt")
-    if err != nil {
-        return
-    }
-    for _, line := range strings.Split(string(content), "\n") {
-        line = strings.TrimSpace(line)
-        if !strings.HasPrefix(line, "find_package(") {
-            continue
-        }
-        inner := line[len("find_package("):]
-        end := strings.IndexAny(inner, " )")
-        if end <= 0 {
-            continue
-        }
-        pkgName := strings.ToLower(inner[:end])
-        deps.require "towner/" + pkgName, ""
-    }
-}
-```
-
-This pattern reads project files and converts upstream dependency names into
-LLAR module ids.
-
-## Parse Meson dependencies
-
-```coffee
-id "freetype/freetype"
-
-fromVer "1.0.0"
-
 func pkgID(name string) string {
     switch name {
     case "zlib":
@@ -152,17 +177,15 @@ func pkgID(name string) string {
 }
 
 onRequire (proj, deps) => {
-    meson := proj.readFile("meson.build")
+    data, err := proj.readFile("CMakeLists.txt")
+    if err != nil {
+        return
+    }
 
-    # dependency('zlib')   -> {name: "zlib", version: ""}
-    # dependency('libpng') -> {name: "libpng", version: ""}
-    matches := findDeps(meson)
+    # find_package(zlib REQUIRED) -> {name: "zlib", version: ""}
+    matches := findDeps(data)
 
     for m in matches {
-        if m.Version == "" {
-            wrap := proj.readFile("subprojects/" + m.Name + ".wrap")
-            m.Version = findWrapVersion(wrap)
-        }
         id := pkgID(m.Name)
         if id == "" {
             continue
@@ -172,10 +195,48 @@ onRequire (proj, deps) => {
 }
 ```
 
-`findDeps`, `findWrapVersion`, and `pkgID` are formula-local helpers. This
-pattern keeps upstream build-system names separate from LLAR module ids.
+`findDeps` and `pkgID` are formula-local helpers. They are not LLAR built-ins.
 
-## Use dependency outputs during build
+For Meson projects, the same pattern applies: discover dependency names from
+`meson.build`, then read `.wrap` files when the version is pinned there.
+
+```coffee
+onRequire (proj, deps) => {
+    meson, err := proj.readFile("meson.build")
+    if err != nil {
+        return
+    }
+
+    # dependency('zlib') -> {name: "zlib", version: ""}
+    matches := findDeps(meson)
+
+    for m in matches {
+        if m.Version == "" {
+            wrap, err := proj.readFile("subprojects/" + m.Name + ".wrap")
+            if err != nil {
+                continue
+            }
+            m.Version = findWrapVersion(wrap)
+        }
+
+        id := pkgID(m.Name)
+        if id == "" {
+            continue
+        }
+        deps.require id, m.Version
+    }
+}
+```
+
+`findWrapVersion` is also a formula-local helper. Keeping the helper local
+makes the formula explicit about how upstream dependency names become LLAR
+module ids.
+
+## Building with dependencies
+
+During `onBuild`, resolved direct dependencies are available through
+`proj.Deps`. Use `ctx.outputDir(dep)` to get a dependency's install directory
+and pass it to the build helper.
 
 ```coffee
 onBuild (ctx, proj, out) => {
@@ -185,8 +246,7 @@ onBuild (ctx, proj, out) => {
         return
     }
 
-    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
-    c.buildType "Release"
+    a := autotools.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
 
     for _, dep := range proj.Deps {
         depDir, err := ctx.outputDir(dep)
@@ -194,43 +254,45 @@ onBuild (ctx, proj, out) => {
             out.addErr err
             return
         }
-        c.use depDir
+        a.use depDir
     }
 
-    err = c.configure()
+    err = a.configure()
     if err != nil {
         out.addErr err
         return
     }
-    err = c.build()
+    err = a.build()
     if err != nil {
         out.addErr err
         return
     }
-    err = c.install()
+    err = a.install()
     if err != nil {
         out.addErr err
         return
     }
+
+    out.setMetadata "-lpng"
 }
 ```
 
-`proj.Deps` contains dependency modules available to this build.
-`ctx.outputDir(dep)` returns the install directory for a dependency. Build
-helpers such as `cmake` and `autotools` can use that directory as an input
-prefix.
+The dependency list belongs in `onRequire`. The dependency install directories
+are used in `onBuild`.
 
-## Emit consumer metadata
+## Build metadata
 
-Build metadata is the information later formulae need to consume the built
-package. It is not the dependency list.
+Build metadata is usage information for the installed package. It is not the
+dependency list and it is not `versions.json`.
+
+For simple C/C++ libraries, metadata may be a linker flag:
 
 ```coffee
 out.setMetadata "-lz"
 out.setMetadata "-lpng"
 ```
 
-A formula may compute metadata from installed files:
+A formula may compute metadata from the installed package:
 
 ```coffee
 c.use installDir
@@ -248,53 +310,46 @@ libpng    -lpng
 freetype  output of pkg-config --libs freetype2
 ```
 
-Dependencies belong in `onRequire`; package usage information belongs in
-`out.setMetadata`.
+## Build matrix
 
-## Read project files during build
+A formula may declare a build matrix:
 
 ```coffee
-id "test/readcfg"
-
-fromVer "1.0.0"
-
-onBuild (ctx, proj, out) => {
-    data, err := proj.readFile("config.txt")
-    if err != nil {
-        out.addErr err
-        return
-    }
-    out.setMetadata string(data)
+matrix Matrix{
+    Require: map[string][]string{
+        "arch": {"amd64", "arm64"},
+        "os":   {"linux"},
+    },
+    Options: map[string][]string{
+        "debug": {"false", "true"},
+    },
 }
 ```
 
-`proj.readFile` can be used in both dependency discovery and build logic.
+LLAR turns the selected matrix values into the matrix string used by the build
+cache and install directory. In a build hook, `ctx.currentMatrix()` returns the
+active matrix string. Use it only when the build command itself needs to branch
+on the selected matrix.
 
-## Test the root build
+## Tests
+
+`onTest` verifies the root build result. It reports failures through
+`out.addErr` and does not emit metadata.
 
 ```coffee
-import "os"
-
-id "test/cmaketest"
-
-fromVer "1.0.0"
-
-onBuild (ctx, proj, out) => {
-    ...
-    out.setMetadata "-lcmtadd"
-}
-
 onTest (ctx, proj, out) => {
     installDir, err := ctx.outputDir()
     if err != nil {
         out.addErr err
         return
     }
+
     testSrc := ctx.SourceDir + "/tests"
     testBuild := ctx.SourceDir + "/_testbuild"
 
     tc := cmake.new(testSrc, testBuild, testBuild+"/_out")
     tc.buildType "Release"
+    tc.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
     tc.use installDir
 
     err = tc.configure()
@@ -315,17 +370,6 @@ onTest (ctx, proj, out) => {
 }
 ```
 
-`onTest` verifies the root build result. It reports failures through
-`out.addErr` and does not emit metadata.
+`onTest` should build and run test code against the installed output, not rely
+on temporary build directories created by `onBuild`.
 
-## Compare versions
-
-Version comparison can be customized with a separate `*_cmp.gox` file.
-
-```coffee
-compareVer (a, b) => {
-    return semver.Compare(a.Version, b.Version)
-}
-```
-
-If no comparator file exists, LLAR uses GNU version comparison.
