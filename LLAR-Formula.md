@@ -7,15 +7,29 @@ build steps, and the metadata consumers need after the package is installed.
 
 When LLAR builds `pnggroup/libpng@v1.6.47`, the flow is:
 
-1. Open the formula directory for `pnggroup/libpng`.
-2. Read `versions.json`.
-3. Choose the formula whose `fromVer` is the highest version not greater than
-   `v1.6.47`.
-4. Resolve direct dependencies from `onRequire` and `versions.json`.
-5. Resolve the full module graph with MVS.
-6. Build dependencies before dependents.
-7. Run `onBuild` for each cache miss.
-8. Save the install directory and metadata in LLAR's build cache.
+```mermaid
+flowchart TD
+    Target["Target: pnggroup/libpng@v1.6.47"]
+    FormulaDir["Open formula directory: pnggroup/libpng"]
+    SelectFormula["Select highest fromVer <= target version"]
+    OnRequire["Run onRequire, if present"]
+    Versions["Read versions.json"]
+    DirectDeps["Fill dependency versions or use fallback dependencies"]
+    MVS["Resolve full module graph with MVS"]
+    BuildOrder["Build dependencies before dependents"]
+    Build["Run onBuild for each cache miss"]
+    Cache["Save install directory and metadata in LLAR build cache"]
+
+    Target --> FormulaDir
+    FormulaDir --> SelectFormula
+    SelectFormula --> OnRequire
+    OnRequire --> Versions
+    Versions --> DirectDeps
+    DirectDeps --> MVS
+    MVS --> BuildOrder
+    BuildOrder --> Build
+    Build --> Cache
+```
 
 ## Formula directory
 
@@ -372,4 +386,3 @@ onTest (ctx, proj, out) => {
 
 `onTest` should build and run test code against the installed output, not rely
 on temporary build directories created by `onBuild`.
-
