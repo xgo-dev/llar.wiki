@@ -1,121 +1,20 @@
 LLAR Formula
 ====
 
-A formula tells LLAR how to resolve and build one module.
-
-```text
-pnggroup/libpng/
-  versions.json
-  *_cmp.gox                 # optional version comparator
-  1.0.0/
-    Libpng_llar.gox         # formula from version 1.0.0
-  1.5.0/
-    Libpng_llar.gox         # formula from version 1.5.0
-```
-
-```json
-{
-  "path": "pnggroup/libpng",
-  "deps": {
-    "1.0.0": [
-      {"path": "madler/zlib", "version": "v1.2.11"}
-    ]
-  }
-}
-```
-
-`versions.json` gives LLAR the module path and a static direct-dependency
-table:
-
-- `path` is the module id for this formula directory.
-- `deps[version]` is the direct dependency list for that source version.
-- If `onRequire` is missing or returns no deps, LLAR uses `deps[version]`.
-- If `onRequire` returns a dep with an empty version, LLAR fills it from
-  `deps[version]`.
-- If the empty-version dep is not in `deps[version]`, LLAR does not invent a
-  version.
-
-Formula loading:
-
-```mermaid
-flowchart TD
-    Target["target: pnggroup/libpng@v1.6.47"]
-    Select["select formula: max fromVer <= target version"]
-    Require{"onRequire returns deps?"}
-    Static["use versions.json deps[target version]"]
-    Fill["fill empty dep versions from versions.json"]
-    MVS["resolve full graph with MVS"]
-    Order["build deps before dependents"]
-    Hit{"cache hit for module/version/matrix?"}
-    Cached["use cached install result"]
-    Build["run onBuild"]
-    Save["save installDir + metadata"]
-    Result["build result"]
-
-    Target --> Select --> Require
-    Require -->|"no"| Static --> MVS
-    Require -->|"yes"| Fill --> MVS
-    MVS --> Order --> Hit
-    Hit -->|"yes"| Cached --> Result
-    Hit -->|"no"| Build --> Save --> Result
-```
-
-`fromVer` selects the formula. If formulae exist at `1.0.0` and `1.5.0`,
-`pnggroup/libpng@1.7.0` uses the `1.5.0` formula.
-
-## Build without deps
+A formula is the `_llar.gox` file that tells LLAR how to discover direct
+dependencies, build the source tree, emit package metadata, and test the
+installed output.
 
 ```coffee
-id "madler/zlib"        # module id
+id "pnggroup/libpng"  # module id
 
-fromVer "1.0.0"         # run formula from this version
+fromVer "1.0.0"  # formula start version
 
-onBuild (ctx, proj, out) => {
-    installDir, err := ctx.outputDir()
-    if err != nil {
-        out.addErr err
-        return
-    }
-
-    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
-    c.buildType "Release"
-    c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
-
-    err = c.configure()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = c.build()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = c.install()
-    if err != nil {
-        out.addErr err
-        return
-    }
-
-    out.setMetadata "-lz"
-}
-```
-
-`ctx.SourceDir` is the source checkout. `ctx.outputDir()` is the current
-module install directory. `out.addErr` reports build failure.
-
-## Build with deps
-
-```coffee
-id "pnggroup/libpng"
-
-fromVer "1.0.0"
-
-onRequire (proj, deps) => {
+onRequire (proj, deps) => {  # extract direct deps from this project
     deps.require "madler/zlib", "v1.2.11"
 }
 
-onBuild (ctx, proj, out) => {
+onBuild (ctx, proj, out) => {  # build this project
     installDir, err := ctx.outputDir()
     if err != nil {
         out.addErr err
@@ -153,10 +52,52 @@ onBuild (ctx, proj, out) => {
 }
 ```
 
-`onRequire` declares direct deps only. LLAR resolves transitives with MVS.
-`proj.Deps` is the resolved direct dependency list available to `onBuild`.
-`ctx.outputDir(dep)` returns a dependency install directory. `cmake.use` and
-`autotools.use` inject that directory into the build environment.
+`onRequire` declares direct deps only. LLAR resolves transitives outside the
+formula. `proj.Deps` is the resolved direct dependency list available to
+`onBuild`. `ctx.outputDir(dep)` returns a dependency install directory.
+`cmake.use` and `autotools.use` inject that directory into the build
+environment.
+
+## Build without deps
+
+```coffee
+id "madler/zlib"
+
+fromVer "1.0.0"
+
+onBuild (ctx, proj, out) => {
+    installDir, err := ctx.outputDir()
+    if err != nil {
+        out.addErr err
+        return
+    }
+
+    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
+    c.buildType "Release"
+    c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
+
+    err = c.configure()
+    if err != nil {
+        out.addErr err
+        return
+    }
+    err = c.build()
+    if err != nil {
+        out.addErr err
+        return
+    }
+    err = c.install()
+    if err != nil {
+        out.addErr err
+        return
+    }
+
+    out.setMetadata "-lz"
+}
+```
+
+`ctx.SourceDir` is the source checkout. `ctx.outputDir()` is the current module
+install directory. `out.addErr` reports build failure.
 
 ## Parse upstream deps
 
@@ -240,8 +181,7 @@ capout => {
 out.setMetadata output
 ```
 
-Metadata is package usage information. It is not the dependency list and it is
-not `versions.json`.
+Metadata is package usage information. It is not the dependency list.
 
 ## Matrix
 
@@ -257,8 +197,8 @@ matrix require = {
 ```
 
 `require` is propagated to dependencies. `options` belongs to the current
-module. LLAR uses the active matrix string in the build cache key and install
-directory. `ctx.currentMatrix()` returns that string inside build/test hooks.
+module. `ctx.currentMatrix()` returns the active matrix string inside
+build/test hooks.
 
 Use `filter matrix` to remove invalid combinations:
 
@@ -309,13 +249,3 @@ onTest (ctx, proj, out) => {
 
 `onTest` verifies the installed output. It reports failures through
 `out.addErr` and does not emit metadata.
-
-## Version comparator
-
-```coffee
-compareVer (a, b) => {
-    return semver.Compare(a.Version, b.Version)
-}
-```
-
-Without `*_cmp.gox`, LLAR uses GNU version comparison.
