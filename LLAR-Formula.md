@@ -5,6 +5,23 @@ A formula describes how LLAR handles one module: which module it belongs to,
 which source versions it covers, how direct dependencies are found, how the
 project is built, and what usage information the built package exposes.
 
+Formula files live under the module's formula directory:
+
+```text
+owner/repo/
+  versions.json
+  Repo_cmp.gox              # optional version comparator
+  1.0.0/
+    Repo_llar.gox           # formula whose fromVer is 1.0.0
+  1.5.0/
+    Repo_llar.gox           # formula whose fromVer is 1.5.0
+```
+
+When building `owner/repo@<version>`, LLAR scans formula files and chooses the
+formula with the highest `fromVer` that is less than or equal to the target
+version. For example, if formulae exist for `1.0.0` and `1.5.0`, then
+`owner/repo@1.7.0` uses the `1.5.0` formula.
+
 ## Build a package
 
 ```coffee
@@ -120,56 +137,43 @@ LLAR module ids.
 ## Parse Meson dependencies
 
 ```coffee
-import "strings"
-
 id "freetype/freetype"
 
 fromVer "1.0.0"
 
-onRequire (proj, deps) => {
-    depMap := make(map[string]string)
-    depMap["zlib"] = "madler/zlib"
-    depMap["libpng"] = "pnggroup/libpng"
-
-    data, err := proj.readFile("meson.build")
-    if err != nil {
-        return
+func pkgID(name string) string {
+    switch name {
+    case "zlib":
+        return "madler/zlib"
+    case "libpng":
+        return "pnggroup/libpng"
     }
-    content := string(data)
+    return ""
+}
 
-    needle := "dependency('"
-    for {
-        i := strings.index(content, needle)
-        if i < 0 {
-            break
-        }
-        content = content[i+len(needle):]
-        j := strings.index(content, "'")
-        if j < 0 {
-            break
-        }
-        name := content[:j]
-        content = content[j+1:]
+onRequire (proj, deps) => {
+    meson := proj.readFile("meson.build")
 
-        modPath, ok := depMap[name]
-        if !ok {
+    # dependency('zlib')   -> {name: "zlib", version: ""}
+    # dependency('libpng') -> {name: "libpng", version: ""}
+    matches := findDeps(meson)
+
+    for m in matches {
+        if m.Version == "" {
+            wrap := proj.readFile("subprojects/" + m.Name + ".wrap")
+            m.Version = findWrapVersion(wrap)
+        }
+        id := pkgID(m.Name)
+        if id == "" {
             continue
         }
-
-        wrapData, wrapErr := proj.readFile("subprojects/" + name + ".wrap")
-        if wrapErr != nil {
-            continue
-        }
-
-        # parse the wrap file and extract the pinned version
-        ver := ...
-        deps.require modPath, "v"+ver
+        deps.require id, m.Version
     }
 }
 ```
 
-This pattern maps build-system dependency names to LLAR modules and reads
-project metadata to choose versions.
+`findDeps`, `findWrapVersion`, and `pkgID` are formula-local helpers. This
+pattern keeps upstream build-system names separate from LLAR module ids.
 
 ## Use dependency outputs during build
 
