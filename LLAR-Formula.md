@@ -1,12 +1,16 @@
 LLAR Formula
 ====
 
+A formula tells LLAR how to resolve and build one module.
+
 ```text
 pnggroup/libpng/
   versions.json
   *_cmp.gox                 # optional version comparator
-  1.0.0/Libpng_llar.gox     # formula from version 1.0.0
-  1.5.0/Libpng_llar.gox     # formula from version 1.5.0
+  1.0.0/
+    Libpng_llar.gox         # formula from version 1.0.0
+  1.5.0/
+    Libpng_llar.gox         # formula from version 1.5.0
 ```
 
 ```json
@@ -20,57 +24,98 @@ pnggroup/libpng/
 }
 ```
 
-`versions.json` provides the module path and the static dependency table.
-LLAR uses it when `onRequire` is missing, returns no deps, or returns a dep
-with an empty version.
+`versions.json` gives LLAR the module path and a static direct-dependency
+table:
+
+- `path` is the module id for this formula directory.
+- `deps[version]` is the direct dependency list for that source version.
+- If `onRequire` is missing or returns no deps, LLAR uses `deps[version]`.
+- If `onRequire` returns a dep with an empty version, LLAR fills it from
+  `deps[version]`.
+- If the empty-version dep is not in `deps[version]`, LLAR does not invent a
+  version.
+
+Formula loading:
 
 ```mermaid
-flowchart LR
-    Target["pnggroup/libpng@v1.6.47"]
-    Formula["select max fromVer <= target"]
-    Deps["onRequire + versions.json"]
-    MVS["MVS build list"]
-    Build["deps first; onBuild on cache miss"]
-    Cache["installDir + metadata cache"]
+flowchart TD
+    Target["target: pnggroup/libpng@v1.6.47"]
+    Select["select formula: max fromVer <= target version"]
+    Require{"onRequire returns deps?"}
+    Static["use versions.json deps[target version]"]
+    Fill["fill empty dep versions from versions.json"]
+    MVS["resolve full graph with MVS"]
+    Order["build deps before dependents"]
+    Hit{"cache hit for module/version/matrix?"}
+    Cached["use cached install result"]
+    Build["run onBuild"]
+    Save["save installDir + metadata"]
+    Result["build result"]
 
-    Target --> Formula --> Deps --> MVS --> Build --> Cache
+    Target --> Select --> Require
+    Require -->|"no"| Static --> MVS
+    Require -->|"yes"| Fill --> MVS
+    MVS --> Order --> Hit
+    Hit -->|"yes"| Cached --> Result
+    Hit -->|"no"| Build --> Save --> Result
 ```
 
+`fromVer` selects the formula. If formulae exist at `1.0.0` and `1.5.0`,
+`pnggroup/libpng@1.7.0` uses the `1.5.0` formula.
+
+## Build without deps
+
 ```coffee
-id "pnggroup/libpng"  # module id
+id "madler/zlib"        # module id
 
-fromVer "1.0.0"  # run formula from this version
+fromVer "1.0.0"         # run formula from this version
 
-func pkgID(name string) string {
-    switch name {
-    case "zlib":
-        return "madler/zlib"
-    }
-    return ""
-}
-
-onRequire (proj, deps) => {  # extract direct deps from this project
-    cmake, err := proj.readFile("CMakeLists.txt")
+onBuild (ctx, proj, out) => {
+    installDir, err := ctx.outputDir()
     if err != nil {
+        out.addErr err
         return
     }
 
-    # find_package(zlib REQUIRED) -> {name: "zlib", version: ""}
-    matches := findDeps(cmake)
+    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
+    c.buildType "Release"
+    c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
 
-    for m in matches {
-        if m.Version == "" {
-            # LLAR may fill this from versions.json
-        }
-        id := pkgID(m.Name)
-        if id == "" {
-            continue
-        }
-        deps.require id, m.Version
+    err = c.configure()
+    if err != nil {
+        out.addErr err
+        return
     }
+    err = c.build()
+    if err != nil {
+        out.addErr err
+        return
+    }
+    err = c.install()
+    if err != nil {
+        out.addErr err
+        return
+    }
+
+    out.setMetadata "-lz"
+}
+```
+
+`ctx.SourceDir` is the source checkout. `ctx.outputDir()` is the current
+module install directory. `out.addErr` reports build failure.
+
+## Build with deps
+
+```coffee
+id "pnggroup/libpng"
+
+fromVer "1.0.0"
+
+onRequire (proj, deps) => {
+    deps.require "madler/zlib", "v1.2.11"
 }
 
-onBuild (ctx, proj, out) => {  # build this project
+onBuild (ctx, proj, out) => {
     installDir, err := ctx.outputDir()
     if err != nil {
         out.addErr err
@@ -108,24 +153,49 @@ onBuild (ctx, proj, out) => {  # build this project
 }
 ```
 
-`fromVer` selects the formula: if formulae exist at `1.0.0` and `1.5.0`,
-`pnggroup/libpng@1.7.0` uses the `1.5.0` formula.
+`onRequire` declares direct deps only. LLAR resolves transitives with MVS.
+`proj.Deps` is the resolved direct dependency list available to `onBuild`.
+`ctx.outputDir(dep)` returns a dependency install directory. `cmake.use` and
+`autotools.use` inject that directory into the build environment.
 
-`onRequire` declares direct deps only. `proj.Deps` is used during build.
-`ctx.outputDir(dep)` returns a dependency install directory.
-
-`out.setMetadata` records package usage information. It is not the dependency
-list.
+## Parse upstream deps
 
 ```coffee
-c.use installDir
-capout => {
-    exec "pkg-config", "--libs", "freetype2"
+func pkgID(name string) string {
+    switch name {
+    case "zlib":
+        return "madler/zlib"
+    case "libpng":
+        return "pnggroup/libpng"
+    }
+    return ""
 }
-out.setMetadata output
+
+onRequire (proj, deps) => {
+    cmake, err := proj.readFile("CMakeLists.txt")
+    if err != nil {
+        return
+    }
+
+    # find_package(zlib REQUIRED) -> {name: "zlib", version: ""}
+    matches := findDeps(cmake)
+
+    for m in matches {
+        id := pkgID(m.Name)
+        if id == "" {
+            continue
+        }
+        deps.require id, m.Version
+    }
+}
 ```
 
-For Meson, the same pattern applies:
+`proj.readFile` reads from the source project. `findDeps` and `pkgID` are
+formula-local helpers; LLAR does not guess how an upstream name maps to a
+module id.
+
+For Meson, read `meson.build`, then read `.wrap` if the version is pinned
+there:
 
 ```coffee
 onRequire (proj, deps) => {
@@ -143,28 +213,52 @@ onRequire (proj, deps) => {
             }
             m.Version = findWrapVersion(wrap)
         }
-        deps.require pkgID(m.Name), m.Version
+
+        id := pkgID(m.Name)
+        if id == "" {
+            continue
+        }
+        deps.require id, m.Version
     }
 }
 ```
 
-`findDeps`, `findWrapVersion`, and `pkgID` are formula-local helpers.
+## Metadata
+
+```coffee
+out.setMetadata "-lz"
+out.setMetadata "-lpng"
+```
+
+or:
+
+```coffee
+c.use installDir
+capout => {
+    exec "pkg-config", "--libs", "freetype2"
+}
+out.setMetadata output
+```
+
+Metadata is package usage information. It is not the dependency list and it is
+not `versions.json`.
 
 ## Matrix
 
 ```coffee
 matrix Matrix{
     Require: map[string][]string{
-        "arch": []string{"amd64", "arm64"},
-        "os":   []string{"linux"},
+        "arch": {"amd64", "arm64"},
+        "os":   {"linux"},
     },
     Options: map[string][]string{
-        "debug": []string{"false", "true"},
+        "debug": {"false", "true"},
     },
 }
 ```
 
-`ctx.currentMatrix()` returns the active matrix string.
+LLAR uses the active matrix string in the build cache key and install
+directory. `ctx.currentMatrix()` returns that string inside build/test hooks.
 
 ## Test
 
@@ -176,16 +270,34 @@ onTest (ctx, proj, out) => {
         return
     }
 
-    tc := cmake.new(ctx.SourceDir+"/tests", ctx.SourceDir+"/_testbuild", ctx.SourceDir+"/_testbuild/_out")
-    tc.use installDir
-    ...
+    testSrc := ctx.SourceDir + "/tests"
+    testBuild := ctx.SourceDir + "/_testbuild"
 
-    exec ctx.SourceDir + "/_testbuild/cmtadd_check"
+    tc := cmake.new(testSrc, testBuild, testBuild+"/_out")
+    tc.buildType "Release"
+    tc.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
+    tc.use installDir
+
+    err = tc.configure()
+    if err != nil {
+        out.addErr err
+        return
+    }
+    err = tc.build()
+    if err != nil {
+        out.addErr err
+        return
+    }
+
+    exec testBuild + "/cmtadd_check"
     if lastErr != nil {
         out.addErr lastErr
     }
 }
 ```
+
+`onTest` verifies the installed output. It reports failures through
+`out.addErr` and does not emit metadata.
 
 ## Version comparator
 
