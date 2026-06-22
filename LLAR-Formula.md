@@ -223,18 +223,10 @@ a dependency to share no option keys with its dependent.
 LLAR tracks the target keys that are actually read by the formula. Keys that
 are not read are not part of that formula's target selection semantics.
 
-`defaultOptions` declares option defaults for initialization prebuilds. It is
-not a target schema:
-
-```coffee
-target defaultOptions = {
-    "debug": ["OFF"],
-    "tests": ["OFF"],
-}
-```
-
-If `defaultOptions` is absent, LLAR does not schedule initialization prebuilds
-for the formula. Requested builds still work normally.
+Formulae may provide option defaults for initialization prebuilds. This is a
+prebuild hint, not a target schema. If option defaults are absent, LLAR does not
+schedule initialization prebuilds for the formula. Requested builds still work
+normally.
 
 Use `filter target` to remove invalid combinations:
 
