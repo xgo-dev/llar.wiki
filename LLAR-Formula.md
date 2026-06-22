@@ -9,26 +9,36 @@ When LLAR builds `pnggroup/libpng@v1.6.47`, the flow is:
 
 ```mermaid
 flowchart TD
-    Target["Target: pnggroup/libpng@v1.6.47"]
-    FormulaDir["Open formula directory: pnggroup/libpng"]
-    SelectFormula["Select highest fromVer <= target version"]
-    OnRequire["Run onRequire, if present"]
-    Versions["Read versions.json"]
-    DirectDeps["Fill dependency versions or use fallback dependencies"]
-    MVS["Resolve full module graph with MVS"]
-    BuildOrder["Build dependencies before dependents"]
-    Build["Run onBuild for each cache miss"]
-    Cache["Save install directory and metadata in LLAR build cache"]
+    Start([Build target<br/>pnggroup/libpng@v1.6.47])
 
-    Target --> FormulaDir
-    FormulaDir --> SelectFormula
-    SelectFormula --> OnRequire
-    OnRequire --> Versions
-    Versions --> DirectDeps
-    DirectDeps --> MVS
-    MVS --> BuildOrder
-    BuildOrder --> Build
-    Build --> Cache
+    subgraph Select["Formula selection"]
+        FormulaDir["Open formula directory<br/>pnggroup/libpng"]
+        Formula["Choose max fromVer<br/>not greater than target version"]
+    end
+
+    subgraph Resolve["Dependency resolution"]
+        Require{"onRequire returns deps?"}
+        StaticDeps["Use versions.json<br/>deps[target version]"]
+        FillDeps["Fill empty dependency versions<br/>from versions.json"]
+        MVS["Resolve full graph<br/>with MVS"]
+    end
+
+    subgraph Build["Dependency-first build"]
+        Order["Build list<br/>dependencies before dependents"]
+        CacheHit{"Cache hit<br/>for module + version + matrix?"}
+        UseCache["Use cached install result"]
+        RunBuild["Run onBuild"]
+        Save["Save install directory<br/>and metadata"]
+    end
+
+    Done([Build result])
+
+    Start --> FormulaDir --> Formula --> Require
+    Require -->|"no"| StaticDeps --> MVS
+    Require -->|"yes"| FillDeps --> MVS
+    MVS --> Order --> CacheHit
+    CacheHit -->|"yes"| UseCache --> Done
+    CacheHit -->|"no"| RunBuild --> Save --> Done
 ```
 
 ## Formula directory
