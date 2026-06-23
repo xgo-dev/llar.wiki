@@ -64,19 +64,34 @@ onBuild (ctx, proj, out) => {
 }
 ```
 
-`target.require` is `map[string]string`. It contains required dimensions such
-as `os`, `arch`, libc, ABI, or toolchain. Required values propagate through
-dependency resolution. Dependencies may ignore keys they do not read, but must
-not select conflicting values.
+The matrix space and the active target view are different.
 
-`target.options` is `map[string]string`. It contains option selections for the
-current module, such as `debug`, `shared`, `zlib`, or `tests`. Options are not
-global requirements. A dependency may read the same option key if it supports
-that option; otherwise the option has no effect on that dependency.
+```go
+type Matrix struct {
+    Require        map[string][]string
+    Options        map[string][]string
+    DefaultOptions map[string][]string
+}
+```
 
-`default {}` is `map[string]string`. It sets defaults for `target.options`
-only. It is a prebuild hint, not a schema. It does not declare legal values and
-does not set `target.require`.
+`Matrix` describes possible values. `target` exposes the selected values for
+one formula invocation.
+
+`target.require["os"]` and `target.options["debug"]` return `string`.
+
+`target.require` contains required dimensions such as `os`, `arch`, libc, ABI,
+or toolchain. Required values propagate through dependency resolution.
+Dependencies may ignore keys they do not read, but must not select conflicting
+values.
+
+`target.options` contains option selections for the current module, such as
+`debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. A
+dependency may read the same option key if it supports that option; otherwise
+the option has no effect on that dependency.
+
+`default {}` sets default selected values for `target.options` only. It is a
+prebuild hint, not a schema. It does not declare legal values and does not set
+`target.require`.
 
 Use `filter target` to remove invalid selections:
 
