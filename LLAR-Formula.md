@@ -99,21 +99,14 @@ type Matrix struct {
 }
 ```
 
-`Matrix` describes possible values. `target` exposes the selected values for
-one formula invocation.
+| Name | Meaning |
+|---|---|
+| `Matrix` | Describes possible build matrix values. |
+| `target` | Exposes the selected values for one formula invocation. |
+| `target.require` | `map[string][]string`. Required dimensions such as `os`, `arch`, libc, ABI, or toolchain. Required values propagate through dependency resolution. Dependencies may ignore keys they do not read, but must not select conflicting values. |
+| `target.options` | `map[string][]string`. Option selections for the current module, such as `debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. A dependency may read the same option key if it supports that option; otherwise the option has no effect on that dependency. |
 
-`target.require` and `target.options` are `map[string][]string`. Use
-`slices.contains` to test whether a value is selected.
-
-`target.require` contains required dimensions such as `os`, `arch`, libc, ABI,
-or toolchain. Required values propagate through dependency resolution.
-Dependencies may ignore keys they do not read, but must not select conflicting
-values.
-
-`target.options` contains option selections for the current module, such as
-`debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. A
-dependency may read the same option key if it supports that option; otherwise
-the option has no effect on that dependency.
+Use `slices.contains` to test whether a value is selected.
 
 `default {}` sets default selected values for `target.options` only. It is a
 prebuild hint, not a schema. It does not declare legal values and does not set
