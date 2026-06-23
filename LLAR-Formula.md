@@ -5,6 +5,26 @@ A formula is a `_llar.gox` file. It declares how one module discovers direct
 dependencies, builds source, emits metadata, selects target variants, and tests
 installed output.
 
+## Formula Classfile
+
+`_llar.gox` is the LLAR formula classfile format. A formula file belongs to the
+LLAR formula class framework. It describes one module formula and can use the
+formula surface directly.
+
+| Surface | Purpose |
+|---|---|
+| `id` | declare the module path served by this formula |
+| `fromVer` | declare the first module version served by this formula |
+| `default` | set default option selections |
+| `filter` | reject invalid target selections |
+| `target` | read the active target selection |
+| `onRequire` | discover direct dependencies |
+| `onBuild` | build and install the module |
+| `onTest` | test installed output |
+
+The formula surface is LLAR's domain knowledge exposed to formula authors.
+`target` is part of that surface, so callbacks and filters read it directly.
+
 ## Shape
 
 ```coffee
@@ -98,11 +118,12 @@ the option has no effect on that dependency.
 prebuild hint, not a schema. It does not declare legal values and does not set
 `target.require`.
 
-Use `filter target` to remove invalid selections:
+Use `filter` to remove invalid selections:
 
 ```coffee
-filter target => {
-    if slices.contains(target.require["os"], "darwin") && slices.contains(target.require["arch"], "mips") {
+filter => {
+    if slices.contains(target.require["os"], "darwin") &&
+        slices.contains(target.require["arch"], "mips") {
         return false
     }
     return true
