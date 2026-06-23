@@ -15,6 +15,7 @@ formula surface directly.
 |---|---|
 | `id` | declare the module path served by this formula |
 | `fromVer` | declare the first module version served by this formula |
+| `target` | declare the target build matrix |
 | `default` | set default option selections |
 | `filter` | reject invalid matrix selections |
 | `matrix` | read the active build matrix |
@@ -23,7 +24,8 @@ formula surface directly.
 | `onTest` | test installed output |
 
 The formula surface is LLAR's domain knowledge exposed to formula authors.
-`matrix` is part of that surface, so callbacks and filters read it directly.
+`target` declares the target build matrix. `matrix` reads the active matrix
+selection, so callbacks and filters read `matrix` directly.
 
 ## Shape
 
@@ -61,8 +63,8 @@ over from its version.
 
 ## Matrix Selection
 
-Formulae do not declare a matrix schema. They read the active matrix selection
-where it affects deps or build behavior.
+Formulae use `target` to declare the target build matrix. They read the active
+matrix selection where it affects deps or build behavior.
 
 ```coffee
 import "slices"
