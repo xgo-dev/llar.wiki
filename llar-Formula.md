@@ -18,13 +18,19 @@ inside the file.
 | `target` | declare and read the build matrix |
 | `default` | set default option selections |
 | `filter` | reject invalid matrix selections |
-| `onRequire` | discover direct dependencies |
-| `onBuild` | build and install the module |
-| `onTest` | test installed output |
+| `onRequire` | register the dependency-discovery callback |
+| `onBuild` | register the build callback |
+| `onTest` | register the installed-output test callback |
 
 The formula surface is LLAR's domain knowledge exposed to formula authors.
 The concept is the build matrix; the formula name is `target`. Callbacks and
 filters read the active build matrix through `target`.
+
+The `on*` entries register callbacks. LLAR calls them at different phases:
+`onRequire` while resolving direct dependencies, `onBuild` when a module must
+be built, and `onTest` when the installed output should be checked.
+`onRequire` exists so formulae can derive dependencies from upstream build
+files instead of manually copying every dependency change into the formula.
 
 ## Shape
 
@@ -39,17 +45,17 @@ default {
     "zlib": "OFF",
 }
 
-onRequire (proj, deps) => {  # extract direct deps from this project
+onRequire (proj, deps) => {  # register dependency discovery
     if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
 
-onBuild (ctx, proj, out) => {  # build this project
+onBuild (ctx, proj, out) => {  # register build steps
     ...
 }
 
-onTest (ctx, proj, out) => {  # test installed output
+onTest (ctx, proj, out) => {  # register installed-output test
     ...
 }
 ```
@@ -130,6 +136,10 @@ part of that formula's matrix semantics.
 ## Discover Dependencies
 
 `onRequire` declares direct deps. LLAR resolves transitives outside the formula.
+For projects that already declare dependencies in CMake, Meson, or another
+build file, `onRequire` can read those files and translate upstream dependency
+names into LLAR module ids. This keeps formula maintenance small when upstream
+versions change their dependency list.
 
 ```coffee
 func pkgID(name string) string {
