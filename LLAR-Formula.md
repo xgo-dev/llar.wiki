@@ -15,17 +15,16 @@ formula surface directly.
 |---|---|
 | `id` | declare the module path served by this formula |
 | `fromVer` | declare the first module version served by this formula |
-| `target` | declare the target build matrix |
+| `target` | declare and read the build matrix |
 | `default` | set default option selections |
 | `filter` | reject invalid matrix selections |
-| `matrix` | read the active build matrix |
 | `onRequire` | discover direct dependencies |
 | `onBuild` | build and install the module |
 | `onTest` | test installed output |
 
 The formula surface is LLAR's domain knowledge exposed to formula authors.
-`target` declares the target build matrix. `matrix` reads the active matrix
-selection, so callbacks and filters read `matrix` directly.
+The concept is the build matrix; the formula name is `target`. Callbacks and
+filters read the active build matrix through `target`.
 
 ## Shape
 
@@ -41,7 +40,7 @@ default {
 }
 
 onRequire (proj, deps) => {  # extract direct deps from this project
-    if slices.contains(matrix.options["zlib"], "ON") {
+    if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
@@ -63,8 +62,8 @@ over from its version.
 
 ## Matrix Selection
 
-Formulae use `target` to declare the target build matrix. They read the active
-matrix selection where it affects deps or build behavior.
+Formulae use `target` for the build matrix. They read the active matrix
+selection where it affects deps or build behavior.
 
 ```coffee
 import "slices"
@@ -75,22 +74,22 @@ default {
 }
 
 onRequire (proj, deps) => {
-    if slices.contains(matrix.options["zlib"], "ON") {
+    if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
 
 onBuild (ctx, proj, out) => {
-    if slices.contains(matrix.require["os"], "linux") {
+    if slices.contains(target.require["os"], "linux") {
         ...
     }
-    if slices.contains(matrix.options["debug"], "ON") {
+    if slices.contains(target.options["debug"], "ON") {
         ...
     }
 }
 ```
 
-The matrix space and the active matrix view are different.
+The build matrix space and the active target selection are different.
 
 ```go
 type Matrix struct {
@@ -100,32 +99,32 @@ type Matrix struct {
 }
 ```
 
-`Matrix` describes possible values. `matrix` exposes the selected values for
+`Matrix` describes possible values. `target` exposes the selected values for
 one formula invocation.
 
-`matrix.require` and `matrix.options` are `map[string][]string`. Use
+`target.require` and `target.options` are `map[string][]string`. Use
 `slices.contains` to test whether a value is selected.
 
-`matrix.require` contains required dimensions such as `os`, `arch`, libc, ABI,
+`target.require` contains required dimensions such as `os`, `arch`, libc, ABI,
 or toolchain. Required values propagate through dependency resolution.
 Dependencies may ignore keys they do not read, but must not select conflicting
 values.
 
-`matrix.options` contains option selections for the current module, such as
+`target.options` contains option selections for the current module, such as
 `debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. A
 dependency may read the same option key if it supports that option; otherwise
 the option has no effect on that dependency.
 
-`default {}` sets default selected values for `matrix.options` only. It is a
+`default {}` sets default selected values for `target.options` only. It is a
 prebuild hint, not a schema. It does not declare legal values and does not set
-`matrix.require`.
+`target.require`.
 
 Use `filter` to remove invalid selections:
 
 ```coffee
 filter => {
-    if slices.contains(matrix.require["os"], "darwin") &&
-        slices.contains(matrix.require["arch"], "mips") {
+    if slices.contains(target.require["os"], "darwin") &&
+        slices.contains(target.require["arch"], "mips") {
         return false
     }
     return true
