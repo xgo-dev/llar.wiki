@@ -8,6 +8,8 @@ installed output.
 ## Shape
 
 ```coffee
+import "slices"
+
 id "pnggroup/libpng"  # module id
 
 fromVer "1.0.0"  # run formula from this version
@@ -17,7 +19,7 @@ default {
 }
 
 onRequire (proj, deps) => {  # extract direct deps from this project
-    if target.options["zlib"] == "ON" {
+    if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
@@ -43,22 +45,24 @@ Formulae do not declare a matrix schema. They read the active target selection
 where it affects deps or build behavior.
 
 ```coffee
+import "slices"
+
 default {
     "debug": "OFF",
     "zlib": "OFF",
 }
 
 onRequire (proj, deps) => {
-    if target.options["zlib"] == "ON" {
+    if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
 
 onBuild (ctx, proj, out) => {
-    if target.require["os"] == "linux" {
+    if slices.contains(target.require["os"], "linux") {
         ...
     }
-    if target.options["debug"] == "ON" {
+    if slices.contains(target.options["debug"], "ON") {
         ...
     }
 }
@@ -77,7 +81,8 @@ type Matrix struct {
 `Matrix` describes possible values. `target` exposes the selected values for
 one formula invocation.
 
-`target.require["os"]` and `target.options["debug"]` return `string`.
+`target.require` and `target.options` are `map[string][]string`. Use
+`slices.contains` to test whether a value is selected.
 
 `target.require` contains required dimensions such as `os`, `arch`, libc, ABI,
 or toolchain. Required values propagate through dependency resolution.
@@ -97,7 +102,7 @@ Use `filter target` to remove invalid selections:
 
 ```coffee
 filter target => {
-    if target.require["os"] == "darwin" && target.require["arch"] == "mips" {
+    if slices.contains(target.require["os"], "darwin") && slices.contains(target.require["arch"], "mips") {
         return false
     }
     return true
