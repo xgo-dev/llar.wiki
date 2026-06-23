@@ -18,9 +18,9 @@ inside the file.
 | `target` | declare and read the build matrix |
 | `default` | set default option selections |
 | `filter` | reject invalid matrix selections |
-| `onRequire` | register the dependency-discovery callback |
-| `onBuild` | register the build callback |
-| `onTest` | register the installed-output test callback |
+| `onRequire` | register the callback LLAR runs to find direct deps |
+| `onBuild` | register the callback LLAR runs to build and install |
+| `onTest` | register the callback LLAR runs to test installed output |
 
 The formula surface is LLAR's domain knowledge exposed to formula authors.
 The concept is the build matrix; the formula name is `target`. Callbacks and
@@ -29,8 +29,6 @@ filters read the active build matrix through `target`.
 The `on*` entries register callbacks. LLAR calls them at different phases:
 `onRequire` while resolving direct dependencies, `onBuild` when a module must
 be built, and `onTest` when the installed output should be checked.
-`onRequire` exists so formulae can derive dependencies from upstream build
-files instead of manually copying every dependency change into the formula.
 
 ## Shape
 
@@ -135,11 +133,9 @@ part of that formula's matrix semantics.
 
 ## Discover Dependencies
 
-`onRequire` declares direct deps. LLAR resolves transitives outside the formula.
-For projects that already declare dependencies in CMake, Meson, or another
-build file, `onRequire` can read those files and translate upstream dependency
-names into LLAR module ids. This keeps formula maintenance small when upstream
-versions change their dependency list.
+`onRequire` keeps dependency maintenance small: read upstream build files,
+translate dependency names to LLAR module ids, and declare direct deps. LLAR
+resolves transitives outside the formula.
 
 ```coffee
 func pkgID(name string) string {
