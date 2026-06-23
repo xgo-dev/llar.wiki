@@ -7,9 +7,9 @@ installed output.
 
 ## Formula Classfile
 
-`_llar.gox` is the LLAR formula classfile format. A formula file belongs to the
-LLAR formula class framework. It describes one module formula and can use the
-formula surface directly.
+`_llar.gox` is an XGo classfile for the LLAR formula class framework. The
+framework abstracts LLAR formula knowledge into a formula surface used directly
+inside the file.
 
 | Surface | Purpose |
 |---|---|
