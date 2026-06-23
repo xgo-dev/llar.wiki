@@ -1,9 +1,11 @@
 LLAR Module
 ====
 
-A module is the formula-store unit identified by module id, for example
-`pnggroup/libpng`. It owns version metadata, version-specific formula files,
-and optional version comparison.
+A module is a package or library unit that is released, versioned, and
+distributed together. LLAR identifies a module by module id, for example
+`pnggroup/libpng`.
+
+The formula store keeps one directory for each module:
 
 ```text
 pnggroup/libpng/
