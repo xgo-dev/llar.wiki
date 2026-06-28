@@ -1,3 +1,5 @@
+# Proposal: Discover Formula Options with XGo AST Rewrite
+
 ## Summary
 
 LLAR needs to know which `target.options` can affect a formula. Instead of asking formula authors to declare every option, LLAR rewrites XGo AST for `target.options[...]` reads, records option keys during formula execution, and probes until the discovered option set is stable.
@@ -6,13 +8,30 @@ LLAR needs to know which `target.options` can affect a formula. Instead of askin
 
 The starting problem is option discovery.
 
-We considered three designs:
+LLAR needs the option set to produce cache keys, artifact keys, and prebuild candidates. We discussed three ways to get that set.
+
+The first idea was explicit matrix declaration:
+
+```coffee
+matrix Matrix{
+    Options: {
+        "zlib": ["ON", "OFF"],
+        "debug": ["ON", "OFF"],
+    },
+}
+```
+
+This was rejected as the source of truth. Formula authors would have to maintain the option list once in `matrix` and again in formula logic. It also asks formula authors to declare the full supported option range up front, even when the formula only knows how the current library reacts to selected options.
+
+The second idea was static analysis. That was also rejected because formula code can use dynamic keys, helpers, loops, and ordinary XGo control flow.
+
+The accepted direction is XGo AST rewrite: keep the formula body as the source of truth and let LLAR observe option reads during formula execution.
 
 | Design | Problem |
 |---|---|
-| Explicit declaration | Formula authors must write options twice: once in declaration, once in formula logic. They also may not know the full supported option range. |
-| Static analysis | Dynamic keys, helpers, loops, and normal XGo control flow make complete inference unreliable. |
-| XGo AST rewrite | Tracks formula behavior directly without duplicated declarations. |
+| Explicit matrix declaration | Rejected. It duplicates formula logic and forces maintainers to declare a complete option range. |
+| Static analysis | Rejected. It cannot reliably handle dynamic keys and normal XGo control flow. |
+| XGo AST rewrite | Accepted. It tracks formula behavior directly without duplicated declarations. |
 
 Example formula logic:
 
