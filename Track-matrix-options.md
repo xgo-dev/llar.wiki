@@ -1,19 +1,25 @@
-# Proposal: Discover Formula Options with XGo AST Rewrite
+# Proposal: Discover Formula Matrix with XGo AST Rewrite
 
 ## Summary
 
-LLAR needs to know which `target.options` can affect a formula. Instead of asking formula authors to declare every option, LLAR rewrites XGo AST for `target.options[...]` reads, records option keys during formula execution, and probes until the discovered option set is stable.
+LLAR needs the complete matrix set that a formula can produce. Requiring formula maintainers to declare that set is the wrong abstraction: a formula maintainer is usually not the upstream library author and often cannot know every supported platform, ABI, toolchain, and option combination in advance. This proposal makes formula code the source of truth. LLAR rewrites XGo AST for matrix reads, records the keys used during execution, and probes until the discovered matrix surface is stable.
 
 ## Background
 
-The starting problem is option discovery.
+The problem is matrix discovery.
 
-LLAR needs the option set to produce cache keys, artifact keys, and prebuild candidates. We discussed three ways to get that set.
+LLAR needs a matrix set for cache keys, artifact keys, and prebuild candidates. We considered three designs.
 
-The first idea was explicit matrix declaration:
+### Explicit Matrix Declaration
+
+One option was to ask formula authors to declare the matrix directly:
 
 ```coffee
 matrix Matrix{
+    Require: {
+        "os": ["linux"],
+        "arch": ["amd64", "arm64"],
+    },
     Options: {
         "zlib": ["ON", "OFF"],
         "debug": ["ON", "OFF"],
@@ -21,19 +27,9 @@ matrix Matrix{
 }
 ```
 
-This was rejected as the source of truth. Formula authors would have to maintain the option list once in `matrix` and again in formula logic. It also asks formula authors to declare the full supported option range up front, even when the formula only knows how the current library reacts to selected options.
+This was rejected because it assumes the formula maintainer knows the full matrix supported by the upstream library. That is often false. Formula maintainers are not necessarily library authors. Support for platforms, ABIs, toolchains, and options is often learned by building, patching, and fixing edge cases over time. Asking the formula maintainer to provide the complete set up front makes matrix correctness depend on manual guesses.
 
-The second idea was static analysis. That was also rejected because formula code can use dynamic keys, helpers, loops, and ordinary XGo control flow.
-
-The accepted direction is XGo AST rewrite: keep the formula body as the source of truth and let LLAR observe option reads during formula execution.
-
-| Design | Problem |
-|---|---|
-| Explicit matrix declaration | Rejected. It duplicates formula logic and forces maintainers to declare a complete option range. |
-| Static analysis | Rejected. It cannot reliably handle dynamic keys and normal XGo control flow. |
-| XGo AST rewrite | Accepted. It tracks formula behavior directly without duplicated declarations. |
-
-Example formula logic:
+It also duplicates formula logic. The same option still appears in the code that actually changes dependency or build behavior:
 
 ```coffee
 if slices.contains(target.options["zlib"], "ON") {
@@ -41,13 +37,32 @@ if slices.contains(target.options["zlib"], "ON") {
 }
 ```
 
-LLAR should discover that this formula reads option `zlib`.
+### Static Analysis
+
+Static analysis was also rejected. Simple reads are easy:
+
+```coffee
+target.options["zlib"]
+```
+
+But formula code can use helpers, branches, loops, and dynamic keys:
+
+```coffee
+key := pickOption()
+target.options[key]
+```
+
+A static scanner cannot reliably infer the complete matrix from normal XGo control flow without becoming another interpreter.
+
+### XGo AST Rewrite
+
+The accepted direction is to observe formula execution. Formula code remains normal. LLAR rewrites matrix reads in XGo AST, records what is read, and probes candidate matrix values until no new matrix keys are discovered.
 
 ## Proposal
 
-LLAR rewrites XGo AST, not Go AST.
+LLAR rewrites XGo AST, not Go AST and not source text.
 
-The rewrite happens after `_llar.gox` is parsed into `github.com/goplus/xgo/ast`, and before XGo compiles that AST into generated Go source for ixgo.
+The rewrite happens after `_llar.gox` is parsed into `github.com/goplus/xgo/ast`, and before XGo compiles that AST into generated Go source for ixgo:
 
 ```text
 _llar.gox source
@@ -57,7 +72,19 @@ _llar.gox source
   -> ixgo
 ```
 
-The rewrite changes `target.options[key]` into `tracker.option(target.options, key)`.
+The rewrite changes matrix reads into tracker calls:
+
+```coffee
+target.options[key]
+```
+
+becomes:
+
+```coffee
+tracker.option(target.options, key)
+```
+
+The same pattern can be used for `target.require[key]` if required dimensions need the same observation path.
 
 ## AST Rewrite
 
@@ -133,11 +160,11 @@ CallExpr
       Fun: Ident("pickKey")
 ```
 
-The key expression is reused as the second argument, so it is evaluated once.
+The key expression is reused as the tracker argument, so it is evaluated once.
 
 ## Tracker Rule
 
-`tracker.option` records the key and returns the same value as the original map lookup.
+The tracker records the key and returns the original map lookup result.
 
 ```go
 func option(values map[string][]string, key string) []string {
@@ -146,17 +173,17 @@ func option(values map[string][]string, key string) []string {
 }
 ```
 
-It must not change formula behavior.
+The tracker must not change formula behavior.
 
-## Discovering Options
+## Matrix Discovery
 
-One run only discovers options read on that path. LLAR probes until no new option keys appear.
+One run only discovers the reads on that execution path. LLAR probes until discovery is stable.
 
-1. Run formula with an initial target.
-2. Record read option keys.
-3. Build candidate targets from discovered keys and seeded values.
-4. Run again.
-5. Stop when no new option keys appear.
+1. Run the formula with an initial matrix.
+2. Record matrix keys read by tracker calls.
+3. Build candidate matrices from discovered keys and seeded values.
+4. Run the formula again with candidate matrices.
+5. Repeat until a full probing round discovers no new keys.
 
 Example:
 
@@ -168,12 +195,13 @@ if slices.contains(target.options["ssl"], "openssl") {
 }
 ```
 
-A first run may discover `ssl`. Probing `ssl=openssl` can discover `shared`.
+An initial run may discover `ssl`. Probing `ssl=openssl` can enter the nested branch and discover `shared`.
 
 ## Boundaries
 
-- Only `target.options[...]` is tracked.
-- `target.require` is not part of this proposal.
-- No duplicated explicit option declaration.
-- No general static analyzer.
-- Values still need seeds from request, defaults, or recognized predicates.
+- Formula code is the source of truth.
+- Explicit matrix declaration is not the source of truth for the complete matrix.
+- The rewrite operates on `github.com/goplus/xgo/ast`.
+- The tracker records reads and preserves original lookup behavior.
+- The proposal does not define a general static analyzer.
+- Values still need seeds from request input, defaults, or recognized predicates.
