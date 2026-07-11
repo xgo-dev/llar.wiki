@@ -1,14 +1,29 @@
-An LLAR build matrix describes the build variants of one module version.
-Build systems commonly vary by operating system, architecture, ABI, toolchain,
-linkage, and package features. LLAR represents these inputs through one matrix
-model and includes the effective selection in the artifact identity.
+One version of a library can be built in several ways. For example, the same
+source may produce these variants:
 
-The design is inspired by Go build constraints. Go constraints select source
-files for one compilation; an LLAR matrix selects a complete build result. Two
-accepted selections may use different dependencies, flags, commands, or
-installed output, and therefore produce different reusable artifacts.
+```text
+linux + amd64 + shared=OFF
+linux + arm64 + shared=OFF
+linux + amd64 + shared=ON
+```
 
-## Matrix Model
+LLAR uses a **build matrix** to describe these differences. The selected matrix
+values tell a formula which dependencies, flags, commands, and output it should
+use. A different accepted selection may produce a different reusable artifact.
+
+This idea is similar to Go build constraints. Go constraints choose source
+files; an LLAR matrix chooses the result of the whole build.
+
+## Matrix Values
+
+LLAR separates matrix values into two groups:
+
+| Group | Meaning | Examples |
+|---|---|---|
+| `Require` | Build environment that dependencies may also need to know. | `os`, `arch`, libc, ABI, toolchain |
+| `Options` | Build choices for the current package. | `shared`, `debug`, `zlib`, `tests` |
+
+The Go representation is:
 
 ```go
 type Matrix struct {
@@ -18,19 +33,13 @@ type Matrix struct {
 }
 ```
 
-| Part | Purpose | Examples |
-|---|---|---|
-| `Require` | Build-environment dimensions that propagate through dependency resolution. Dependencies using the same dimension must select compatible values. | `os`, `arch`, ABI, libc, toolchain |
-| `Options` | Package-specific build choices. An option affects only formulae that read it. | `shared`, `debug`, `zlib`, `tests` |
-| `DefaultOptions` | Option values used when the request omits those keys. | `debug=OFF`, `shared=OFF` |
+A build request is flat. The caller does not need to decide whether a value is
+Require or Options. A formula makes that decision by reading the value through
+`target.require` or `target.options`.
 
-A build request supplies a flat set of matrix values. Formula usage determines
-whether a key is consumed through `target.require` or `target.options`; callers
-do not classify request values themselves.
+## Using Matrix Values
 
-## Formula Usage
-
-Formula callbacks read the active matrix selection through `target`:
+Formula callbacks read the selected values through `target`:
 
 ```coffee
 import "slices"
@@ -45,16 +54,25 @@ onBuild (ctx, proj, out) => {
     if slices.contains(target.require["os"], "linux") {
         ...
     }
+
     if slices.contains(target.options["shared"], "ON") {
         ...
     }
 }
 ```
 
-Only keys read by the formula participate in that module's matrix semantics.
-Unused request keys do not change its artifact identity.
+In this example:
 
-`defaults` supplies omitted option values:
+- `os` is required build environment and is passed through dependency
+  resolution.
+- `zlib` and `shared` are choices used only by formulas that support them.
+
+Only values read by a formula affect that module's build variant. An unrelated
+request value does not create another artifact for the module.
+
+## Defaults
+
+`defaults` supplies option values when the request does not provide them:
 
 ```coffee
 defaults {
@@ -63,48 +81,52 @@ defaults {
 }
 ```
 
-Requested values override defaults with the same key. Defaults apply only to
-options; they do not set required dimensions or declare every legal value.
+An explicitly requested value replaces the default for the same key. Defaults
+apply only to Options; they do not set `os`, `arch`, or other Require values.
 
-## Dependency Propagation
+## Dependencies
 
-Given this request:
+Suppose the request is:
 
 ```text
 os=linux, arch=arm64, zlib=ON
 ```
 
-if `pnggroup/libpng` reads `zlib` and depends on `madler/zlib`, their effective
-matrices are:
+`pnggroup/libpng` reads the `zlib` option and depends on `madler/zlib`. Their
+effective matrices are:
 
 ```text
 pnggroup/libpng: os=linux, arch=arm64 | zlib=ON
 madler/zlib:     os=linux, arch=arm64
 ```
 
-Required dimensions propagate across the dependency edge. Package options stay
-only where they affect formula behavior.
+The environment values reach the dependency. The `zlib` option stays with
+libpng because zlib's own formula does not use that option.
 
-## Combination Space
+## Possible Combinations
 
-Each dimension contributes possible values. Their Cartesian product describes
-the possible artifact variants before unsupported selections are filtered:
+When a matrix has several values, each choice can produce another build
+variant:
 
 ```text
 os:     [linux, darwin]
 arch:   [amd64, arm64]
 shared: [ON, OFF]
-
-2 x 2 x 2 = 8 possible variants
 ```
 
-The matrix describes variant possibility. Build policy separately decides
-which accepted variants are prebuilt and which are built on demand.
+This gives up to eight combinations:
+
+```text
+2 operating systems x 2 architectures x 2 shared modes = 8
+```
+
+The matrix describes what can be selected. LLAR may prebuild some combinations
+and build others only when requested.
 
 ## Filter
 
-`filter` rejects a selected combination that the formula or upstream project
-cannot build:
+Not every combination is supported by every project. A formula can reject an
+unsupported selection with `filter`:
 
 ```coffee
 filter => {
@@ -116,50 +138,51 @@ filter => {
 }
 ```
 
-LLAR injects the selected `target` before running `filter`. A false result means
-the module version does not support that selection, so dependency discovery and
-building do not continue for it.
+LLAR sets `target` before running the filter. When the filter returns false,
+LLAR stops before dependency discovery and building for that selection.
 
-Filter is appropriate for external compatibility limits, such as an upstream
-project not supporting a platform combination. It should not be the primary
-way to model options whose meanings depend on each other.
+Use Filter for real limits of the platform or upstream project. For example,
+an upstream library may simply not support one operating-system and
+architecture pair.
 
-## Best Practices
+## Best Practice: Keep Options Independent
 
-### Keep Dimensions Orthogonal
+Matrix keys should be understandable on their own. Choosing one key should not
+make another key appear, disappear, or change its meaning.
 
-A matrix dimension should remain meaningful and independently selectable
-regardless of the values chosen for other dimensions. Orthogonal dimensions
-keep the matrix close to a Cartesian product instead of turning it into a graph
-of conditional keys and values.
-
-This matters because orthogonality provides:
-
-- **Predictable combinations:** LLAR and formula authors can enumerate variants
-  without a separate cross-key constraint solver.
-- **Stable artifact identity:** every selected value contributes meaningfully to
-  the result, avoiding duplicate artifacts that differ only by irrelevant keys.
-- **Independent propagation:** required dimensions can move across dependency
-  edges without carrying package-specific conditional rules.
-- **Local formula logic:** matrix discovery, defaults, overrides, tests, and
-  maintenance can treat each key independently instead of reconstructing option
-  prerequisites.
-
-If one option exists only under a particular value of another option, merge the
-valid combinations into one dimension. Do not model an OpenSSL-only linkage
-option separately:
+Dependent keys quickly create confusing combinations. For example:
 
 ```text
 tls:             [native, openssl]
 openssl-linkage: [static, shared]
 ```
 
-`openssl-linkage` has no meaning when `tls=native`, and the Cartesian product
-creates meaningless selections. Represent the valid choices directly:
+What does this mean?
+
+```text
+tls=native, openssl-linkage=static
+```
+
+The linkage value has no effect because OpenSSL is not selected. It still makes
+the matrix look larger and may create different cache names for builds that are
+actually the same.
+
+Represent the real choices as one option instead:
 
 ```text
 tls: [native, openssl-static, openssl-shared]
 ```
 
-Use `filter` for genuine upstream compatibility restrictions, not to preserve a
-dependent option model that can be expressed as one orthogonal dimension.
+Independent options make formulas easier to write because:
+
+- every combination has a clear meaning;
+- defaults cannot produce half-valid selections;
+- cache and artifact names do not contain irrelevant values;
+- dependencies can receive Require values without learning option rules from
+  another package;
+- LLAR can discover and test each matrix key without first satisfying another
+  key.
+
+Use Filter for genuine platform limitations. When two options describe one
+combined choice, merge them into one option instead of connecting them with
+Filter rules.
