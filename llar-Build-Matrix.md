@@ -11,10 +11,21 @@ LLAR uses a **build matrix** to describe these differences. The selected matrix
 values tell a formula which dependencies, flags, commands, and output it should
 use. A different accepted selection may produce a different reusable artifact.
 
-This idea is inspired by Go build constraints, but they describe different
-things. Go build constraints decide which source files take part in one build.
-An LLAR matrix describes the complete build outputs that the same module source
-can produce, with each matrix selection representing one artifact variant.
+LLAR's build matrix is inspired by Go build constraints. For example, when
+building for Linux, Go includes a file marked with `//go:build linux` and leaves
+out files for other targets. The constraint selects source files for one build.
+
+LLAR instead builds reusable artifacts across a dependency graph. A build such
+as:
+
+```text
+libpng: os=linux, arch=arm64 | shared=ON
+  zlib: os=linux, arch=arm64
+```
+
+selects a libpng artifact and the matching zlib dependency artifact. Some
+values must reach dependencies, while others belong only to the current
+package. This leads to LLAR's matrix model.
 
 ## Matrix Values
 
