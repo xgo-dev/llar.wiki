@@ -11,8 +11,10 @@ LLAR uses a **build matrix** to describe these differences. The selected matrix
 values tell a formula which dependencies, flags, commands, and output it should
 use. A different accepted selection may produce a different reusable artifact.
 
-This idea is similar to Go build constraints. Go constraints choose source
-files; an LLAR matrix chooses the result of the whole build.
+This idea is inspired by Go build constraints, but they describe different
+things. Go build constraints decide which source files take part in one build.
+An LLAR matrix describes the complete build outputs that the same module source
+can produce, with each matrix selection representing one artifact variant.
 
 ## Matrix Values
 
@@ -20,8 +22,17 @@ LLAR separates matrix values into two groups:
 
 | Group | Meaning | Examples |
 |---|---|---|
-| `Require` | Build environment that dependencies may also need to know. | `os`, `arch`, libc, ABI, toolchain |
+| `Require` | Build environment that dependencies may also need to know. | `os`, `arch`, libc, ABI |
 | `Options` | Build choices for the current package. | `shared`, `debug`, `zlib`, `tests` |
+
+The available `os` and `arch` values are not defined separately by each
+formula. They are expected to come from LLAR's platform and toolchain support as
+described by the [Cross Compile](Cross-compile) design, which is still WIP.
+
+For example, a future LLAR integration may use `esp32-clang` internally to make
+`arch=xtensa-esp32` available as a build target. The request selects the target
+architecture; LLAR chooses and configures the compiler behind it. A formula only
+decides whether its library supports that target.
 
 The Go representation is:
 
@@ -130,8 +141,7 @@ unsupported selection with `filter`:
 
 ```coffee
 filter => {
-    if slices.contains(target.require["os"], "darwin") &&
-        slices.contains(target.require["arch"], "mips") {
+    if slices.contains(target.require["arch"], "xtensa-esp32") {
         return false
     }
     return true
@@ -141,9 +151,10 @@ filter => {
 LLAR sets `target` before running the filter. When the filter returns false,
 LLAR stops before dependency discovery and building for that selection.
 
-Use Filter for real limits of the platform or upstream project. For example,
-an upstream library may simply not support one operating-system and
-architecture pair.
+In this future example, LLAR may know how to build for `xtensa-esp32`, while the
+current library does not support that architecture. Filter rejects the
+library-specific limitation without removing the target from LLAR's platform
+support.
 
 ## Best Practice: Keep Options Independent
 
