@@ -52,6 +52,27 @@ if slices.contains(target.options["shared"], "ON") {
 }
 ```
 
+## Orthogonality
+
+Matrix dimensions must be orthogonal: selecting a value from one dimension
+must not determine whether another dimension exists or which values it accepts.
+This keeps the matrix a Cartesian product of independent dimensions.
+
+If two options depend on each other, represent their valid combinations as one
+dimension. For example, do not model an OpenSSL-only linkage option separately:
+
+```text
+tls:             [native, openssl]
+openssl-linkage: [static, shared]
+```
+
+`openssl-linkage` has no meaning when `tls=native`. Merge the dependent choices
+instead:
+
+```text
+tls: [native, openssl-static, openssl-shared]
+```
+
 ## Defaults
 
 `defaults` provides option values omitted by the request:
