@@ -14,7 +14,7 @@ a second matrix schema or a general static analyzer.
 The original design asked each formula to declare its complete matrix:
 
 ```coffee
-matrix Matrix{
+matrix {
     Require: {
         "os": ["linux"],
         "arch": ["amd64", "arm64"],
