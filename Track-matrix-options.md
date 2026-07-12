@@ -36,19 +36,21 @@ matrix Matrix{
 }
 ```
 
-The same dimensions still appeared in the executable formula logic:
+The explicit block was later removed because it assumes the formula maintainer
+knows the full matrix supported by the upstream library. That is often false.
+Formula maintainers are not necessarily library authors, and support for
+platforms, ABIs, toolchains, and options is often learned by building,
+patching, and fixing edge cases over time. Requiring the complete set up front
+makes matrix correctness depend on manual guesses.
+
+It also duplicates formula logic. The same option still appears in the code
+that changes dependency or build behavior:
 
 ```coffee
 if slices.contains(target.options["ssl"], "openssl") {
     ...
 }
 ```
-
-The explicit block was part of the original formula design. It was later
-removed after matrix semantics moved to the values actually read through
-`target`. Keeping the block would require formula authors to maintain both a
-possible-value declaration and the code that uses those values, while unread
-declarations would not affect the formula at all.
 
 ### 2. Static Data-Flow Analysis
 
