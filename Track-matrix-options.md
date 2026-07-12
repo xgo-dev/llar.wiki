@@ -43,6 +43,23 @@ if slices.contains(target.options["zlib"], "ON") {
 The explicit declaration was therefore removed. The keys actually read through
 `target.require` and `target.options` define the formula's matrix surface.
 
+## Static Analysis
+
+Static analysis was also rejected. Simple reads are easy:
+
+```coffee
+target.options["zlib"]
+```
+
+But formula code can use helpers, branches, loops, and dynamic keys:
+
+```coffee
+key := pickOption()
+target.options[key]
+```
+
+A static scanner cannot reliably infer the complete matrix from normal XGo control flow without becoming another interpreter.
+
 ## XGo AST Rewrite
 
 The next design observed those reads by rewriting XGo AST:
