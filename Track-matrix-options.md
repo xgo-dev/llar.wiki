@@ -1,26 +1,15 @@
-# Proposal: Discover Formula Matrix by Execution
+# Discover Formula Matrix
 
 ## Summary
 
-LLAR needs the complete matrix set that a formula can produce. Requiring
-formula maintainers to declare that set is the wrong abstraction: a formula
-maintainer is usually not the upstream library author and often cannot know
-every supported platform, ABI, toolchain, and option combination in advance.
-This proposal makes formula code the source of truth.
+The matrix tracker evolved through three designs: explicit declaration, XGo AST
+rewrite, and finally Go SSA call insertion. The goal of that evolution was to
+make executable formula logic the source of truth without requiring a second
+matrix schema or a general static analyzer.
 
-The initial design rewrote XGo AST for matrix reads. The current design keeps
-the same runtime-observation model but instruments generated Go SSA instead.
+## Explicit Declaration
 
-## Background
-
-The problem is matrix discovery.
-
-LLAR needs a matrix set for cache keys, artifact keys, and prebuild candidates.
-We considered three designs.
-
-### Explicit Matrix Declaration
-
-One option was to ask formula authors to declare the matrix directly:
+The original design asked each formula to declare its complete matrix:
 
 ```coffee
 matrix Matrix{
@@ -35,16 +24,13 @@ matrix Matrix{
 }
 ```
 
-The explicit declaration was later removed because it assumes the formula
-maintainer knows the full matrix supported by the upstream library. That is
-often false. Formula maintainers are not necessarily library authors. Support
-for platforms, ABIs, toolchains, and options is often learned by building,
-patching, and fixing edge cases over time. Asking the formula maintainer to
-provide the complete set up front makes matrix correctness depend on manual
-guesses.
+This assumes the formula maintainer knows the full matrix supported by the
+upstream library. That is often false. Formula maintainers are not necessarily
+library authors, and support for platforms, ABIs, toolchains, and options is
+often learned by building, patching, and fixing edge cases over time. Requiring
+the complete set up front makes matrix correctness depend on manual guesses.
 
-It also duplicates formula logic. The same option still appears in the code
-that actually changes dependency or build behavior:
+It also duplicates formula logic:
 
 ```coffee
 if slices.contains(target.options["zlib"], "ON") {
@@ -52,220 +38,28 @@ if slices.contains(target.options["zlib"], "ON") {
 }
 ```
 
-### Static Analysis
+The explicit declaration was therefore removed. The keys actually read through
+`target.require` and `target.options` define the formula's matrix surface.
 
-Static analysis was also rejected. Simple reads are easy:
+## XGo AST Rewrite
 
-```coffee
-target.options["zlib"]
-```
-
-But formula code can use helpers, branches, loops, and dynamic keys:
-
-```coffee
-key := pickOption()
-target.options[key]
-```
-
-A static scanner cannot reliably infer the complete matrix from normal XGo
-control flow without becoming another interpreter.
-
-### XGo AST Rewrite
-
-The accepted direction was to observe formula execution. Formula code remains
-normal. LLAR initially rewrote matrix reads in XGo AST, recorded what was read,
-and probed candidate matrix values until no new matrix keys were discovered.
-
-## Initial Proposal
-
-LLAR rewrites XGo AST, not Go AST and not source text.
-
-The rewrite happens after `_llar.gox` is parsed into
-`github.com/goplus/xgo/ast`, and before XGo compiles that AST into generated
-Go source for ixgo:
-
-```text
-_llar.gox source
-  -> XGo AST
-  -> rewritten XGo AST
-  -> generated Go source
-  -> ixgo
-```
-
-The rewrite changes matrix reads into tracker calls:
+The next design observed those reads by rewriting XGo AST:
 
 ```coffee
 target.options[key]
 ```
 
-becomes:
+became:
 
 ```coffee
-tracker.option(target.options, key)
+trackOptions(target.options, key)
 ```
 
-The same pattern can be used for `target.require[key]` if required dimensions
-need the same observation path.
+The tracker recorded the key and returned the original map value, so formula
+behavior remained unchanged.
 
-## AST Rewrite
-
-Original:
-
-```coffee
-target.options["zlib"]
-```
-
-```text
-IndexExpr
-  X:
-    SelectorExpr
-      X:   Ident("target")
-      Sel: Ident("options")
-  Index:
-    BasicLit("zlib")
-```
-
-Rewritten:
-
-```coffee
-tracker.option(target.options, "zlib")
-```
-
-```text
-CallExpr
-  Fun:
-    SelectorExpr
-      X:   Ident("tracker")
-      Sel: Ident("option")
-  Args:
-    SelectorExpr
-      X:   Ident("target")
-      Sel: Ident("options")
-    BasicLit("zlib")
-```
-
-Dynamic key:
-
-```coffee
-target.options[pickKey()]
-```
-
-```text
-IndexExpr
-  X:
-    SelectorExpr
-      X:   Ident("target")
-      Sel: Ident("options")
-  Index:
-    CallExpr
-      Fun: Ident("pickKey")
-```
-
-Rewritten:
-
-```coffee
-tracker.option(target.options, pickKey())
-```
-
-```text
-CallExpr
-  Fun:
-    SelectorExpr
-      X:   Ident("tracker")
-      Sel: Ident("option")
-  Args:
-    SelectorExpr
-      X:   Ident("target")
-      Sel: Ident("options")
-    CallExpr
-      Fun: Ident("pickKey")
-```
-
-The key expression is reused as the tracker argument, so it is evaluated once.
-
-## Tracker Rule
-
-The tracker records the key and returns the original map lookup result.
-
-```go
-func option(values map[string][]string, key string) []string {
-    record(key)
-    return values[key]
-}
-```
-
-The tracker must not change formula behavior.
-
-## Matrix Discovery
-
-One run only discovers the reads on that execution path. The original probe
-design repeated discovery until it became stable.
-
-1. Run the formula with an initial matrix.
-2. Record matrix keys read by tracker calls.
-3. Build candidate matrices from discovered keys and seeded values.
-4. Run the formula again with candidate matrices.
-5. Repeat until a full probing round discovers no new keys.
-
-Example:
-
-```coffee
-if slices.contains(target.options["ssl"], "openssl") {
-    if slices.contains(target.options["shared"], "ON") {
-        ...
-    }
-}
-```
-
-An initial run may discover `ssl`. Probing `ssl=openssl` can enter the nested
-branch and discover `shared`.
-
-## Initial Boundaries
-
-- Formula code is the source of truth.
-- Explicit matrix declaration is not the source of truth for the complete
-  matrix.
-- The rewrite operates on `github.com/goplus/xgo/ast`.
-- The tracker records reads and preserves original lookup behavior.
-- The proposal does not define a general static analyzer.
-- Values still need seeds from request input, defaults, or recognized
-  predicates.
-
-## Design Adjustment
-
-The XGo AST rewrite worked for direct reads, but complete coverage required
-handling more than one `IndexExpr` shape:
-
-- a Require or Options map may be assigned to another variable;
-- the map may be passed through a helper or returned from one;
-- map index expressions have single-value and comma-ok forms;
-- an `IndexExpr` may refer to a map, slice, array, or string;
-- preserving evaluation order requires parent-context-aware rewrites.
-
-Following aliases and helper arguments in AST would reintroduce the data-flow
-analysis that runtime observation was intended to avoid. Generated Go SSA
-already provides resolved call targets, concrete types, and normalized
-`ssa.Lookup` instructions. The observation point therefore moved from XGo AST
-to Go SSA.
-
-## Current Design
-
-### Pipeline
-
-```text
-_llar.gox source
-  -> generated Go source
-  -> ixgo LoadFile builds Go SSA
-  -> tracker inserts SSA calls
-  -> ixgo interpreter
-```
-
-Instrumentation runs after the SSA builder finishes and before
-`Context.NewInterp`. It does not modify XGo AST or ixgo.
-
-### SSA Instrumentation
-
-Consider a formula helper:
+This worked for direct reads, but normal formula code can move the map before
+reading it:
 
 ```coffee
 func read(values map[string][]string, key string) []string {
@@ -276,7 +70,38 @@ options := target.options
 _ = read(options, "shared")
 ```
 
-The tracker inserts:
+The lookup no longer contains `target.options` in its AST. Covering this case
+would require following aliases, parameters, returns, closures, and interfaces.
+AST rewriting would also need to distinguish maps from slices or arrays,
+preserve comma-ok map lookup semantics, and maintain expression evaluation
+order. The rewrite was becoming a type and data-flow analyzer.
+
+## SSA Call Insertion
+
+After XGo generates Go source, ixgo `LoadFile` builds typed Go SSA. At that
+point:
+
+- target accessor calls have resolved method identities;
+- map reads are normalized as `ssa.Lookup`;
+- aliases and helper arguments preserve the same runtime map identity.
+
+The tracker now runs in this pipeline:
+
+```text
+_llar.gox source
+  -> generated Go source
+  -> ixgo LoadFile builds Go SSA
+  -> tracker inserts calls
+  -> ixgo interpreter
+```
+
+It inserts two kinds of observation:
+
+1. After `matrixTarget.Options()` or `matrixTarget.Require()`, register the
+   returned map identity and its category.
+2. Before each matching `ssa.Lookup`, report the map and key.
+
+The helper example becomes:
 
 ```text
 options = target.Options()
@@ -287,43 +112,23 @@ read(options, "shared"):
     value = lookup options["shared"]
 ```
 
-`__internalOptionsTracker` and `__internalRequireTracker` register the
-runtime identity of maps returned by the target accessors.
-`__internalLookupTracker` observes each matching `ssa.Lookup` before the
-original lookup executes.
+Assignments and helper calls keep the same map identity, so the lookup remains
+associated with Options. An ordinary map passed to the same helper has a
+different identity and is ignored. The original lookup is not replaced.
 
-Map identity survives assignment and function arguments. A lookup inside a
-helper therefore remains associated with Options or Require. An ordinary map
-passed to the same helper has a different identity and is ignored.
+## Probe
 
-### Probe
+`LoadFS` temporarily injects fresh non-nil empty Require and Options maps,
+then executes `OnRequire` and `OnBuild`. Empty values let formula code run
+without first constructing a valid matrix, while each executed lookup still
+reveals its key.
 
-`LoadFS` temporarily replaces the target with fresh non-nil empty Require and
-Options maps, then executes `OnRequire` and `OnBuild`.
-
-```coffee
-if slices.contains(target.options["zlib"], "ON") {
-    ...
-}
-shared := slices.contains(target.options["shared"], "ON")
-```
-
-The empty lookups return no selected value, but the tracker records `zlib` and
-`shared` before the hook succeeds or fails. Probe panics are isolated between
-hooks, and the original target is restored afterward.
-
-`Filter` is intentionally not executed during probe. It validates the real
-selected target later in module loading.
-
-### Result
-
-The current tracker records keys only:
+`Filter` is not executed during probe. The original target is restored after
+probe, and the tracker returns keys only:
 
 ```go
 Matrix{
-    Require: map[string][]string{
-        "os": nil,
-    },
+    Require: map[string][]string{"os": nil},
     Options: map[string][]string{
         "shared": nil,
         "ssl":    nil,
@@ -331,26 +136,17 @@ Matrix{
 }
 ```
 
-The discovered keys are used later to fill same-named selected values into
-Require or Options. The real target is then injected before `Filter` and the
-real `OnRequire` execution.
+Later module loading fills same-named selected values into Require or Options,
+merges defaults, injects the real target, and then executes `Filter` and the
+real `OnRequire`.
 
 ```text
-LoadFS: discover keys with fake target
+discover keys
   -> fill selected values by key
-  -> inject real target
+  -> inject target
   -> Filter
   -> OnRequire
 ```
 
-The tracker does not infer every value accepted by a formula.
-
-### Current Boundaries
-
-The current tracker covers direct lookups, aliases, helper parameters and
-returns, dynamic keys, comma-ok lookups, closures, interfaces, structs, map
-pointers, and named map types with the same underlying type.
-
-It does not currently follow a matrix map copied into a new map, observe keys
-read only through map iteration, or instrument lookups inside functions without
-an SSA body.
+The tracker discovers matrix ownership by key. It does not infer every value
+accepted by a formula.
