@@ -2,10 +2,12 @@
 
 ## Summary
 
-The matrix tracker evolved through three designs: explicit declaration, XGo AST
-rewrite, and finally Go SSA call insertion. The goal of that evolution was to
-make executable formula logic the source of truth without requiring a second
-matrix schema or a general static analyzer.
+LLAR needs to collect the complete matrix set of each formula so it can know
+which selections affect that formula and which build variants may exist. The
+matrix tracker evolved through three designs to provide that information:
+explicit declaration, XGo AST rewrite, and finally Go SSA call insertion. The
+goal was to make executable formula logic the source of truth without requiring
+a second matrix schema or a general static analyzer.
 
 ## Explicit Declaration
 
