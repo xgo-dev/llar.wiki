@@ -9,7 +9,19 @@ hooks with an empty target, and records the matrix keys that are actually read.
 
 ## Background
 
-The original design required each formula to declare its complete matrix:
+The original formula model separated the possible build matrix from the active
+target selection. A formula declared the possible matrix values, while
+callbacks read the selected values through `target`.
+
+As the formula model evolved, `defaults` became a prebuild hint rather than a
+schema of legal values, and the keys actually read through `target` became the
+formula's matrix semantics. This created the need to discover those reads.
+
+## Options Considered
+
+### 1. Explicit Matrix Declaration
+
+The original design represented the possible build space directly:
 
 ```coffee
 matrix Matrix{
@@ -24,8 +36,7 @@ matrix Matrix{
 }
 ```
 
-The declaration duplicated the same information already used by the build
-logic:
+The same dimensions still appeared in the executable formula logic:
 
 ```coffee
 if slices.contains(target.options["ssl"], "openssl") {
@@ -33,18 +44,11 @@ if slices.contains(target.options["ssl"], "openssl") {
 }
 ```
 
-It also made the formula author responsible for maintaining a complete support
-list even when upstream support changes or is not known in advance. The
-declaration and the executable formula could easily drift apart.
-
-## Options Considered
-
-### 1. Explicit Matrix Declaration
-
-Keep the matrix block and treat it as the source of truth.
-
-This is simple to load, but duplicates formula logic and depends on manual
-maintenance. It was rejected.
+The explicit block was part of the original formula design. It was later
+removed after matrix semantics moved to the values actually read through
+`target`. Keeping the block would require formula authors to maintain both a
+possible-value declaration and the code that uses those values, while unread
+declarations would not affect the formula at all.
 
 ### 2. Static Data-Flow Analysis
 
