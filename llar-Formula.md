@@ -19,7 +19,7 @@ inside the file.
 | `id` | declare the module path served by this formula |
 | `fromVer` | declare the first module version served by this formula |
 | `target` | declare and read the build matrix |
-| `default` | set default option selections |
+| `defaults` | set default option selections |
 | `filter` | reject invalid matrix selections |
 | `onRequire` | register the callback LLAR runs to find direct deps |
 | `onBuild` | register the callback LLAR runs to build and install |
@@ -42,7 +42,7 @@ id "pnggroup/libpng"  # module id
 
 fromVer "1.0.0"  # run formula from this version
 
-default {
+defaults {
     "zlib": "OFF",
 }
 
@@ -76,7 +76,7 @@ selection where it affects deps or build behavior.
 ```coffee
 import "slices"
 
-default {
+defaults {
     "debug": "OFF",
     "zlib": "OFF",
 }
@@ -116,7 +116,7 @@ type Matrix struct {
 
 Use `slices.contains` to test whether a value is selected.
 
-`default {}` sets default selected values for `target.options` only. It is a
+`defaults {}` sets default selected values for `target.options` only. It is a
 prebuild hint, not a schema. It does not declare legal values and does not set
 `target.require`.
 
