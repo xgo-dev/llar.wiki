@@ -1,9 +1,12 @@
 LLAR Formula
 ====
 
-A formula is a `_llar.gox` file. It declares how one module discovers direct
-dependencies, builds source, emits metadata, selects matrix variants, and tests
-installed output.
+A formula is a `_llar.gox` build description for an upstream GitHub repository.
+It declares how that repository discovers direct dependencies, builds source,
+emits metadata, selects matrix variants, and tests installed output. A formula
+does not create a new package identity: its module id is the repository's
+`<owner>/<repo>` path. For example, a formula for `github.com/madler/zlib` uses
+the module id `madler/zlib`.
 
 ## Formula Classfile
 
@@ -58,7 +61,8 @@ onTest (ctx, proj, out) => {  # register installed-output test
 }
 ```
 
-`id` is the module path served by this formula.
+`id` is the upstream GitHub repository's `<owner>/<repo>` path served by this
+formula.
 
 `fromVer` is the first module version served by this formula file. If a later
 formula for the same module has a higher `fromVer`, that later formula takes

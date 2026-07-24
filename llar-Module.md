@@ -2,8 +2,12 @@ LLAR Module
 ====
 
 A module is a package or library unit that is released, versioned, and
-distributed together. LLAR identifies a module by module id, for example
-`pnggroup/libpng`.
+distributed together. Its module id comes from the upstream GitHub repository:
+`github.com/<owner>/<repo>` becomes `<owner>/<repo>`. For example, the upstream
+repository `github.com/madler/zlib` has the LLAR module id `madler/zlib`.
+
+LLAR does not assign a separate package name or namespace. Formulae and
+artifacts use this repository-derived module id throughout the system.
 
 The formula store keeps one directory for each module:
 
