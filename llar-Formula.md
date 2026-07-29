@@ -10,53 +10,54 @@ the module id `madler/zlib`.
 
 ## Formula Classfile
 
-`_llar.gox` is an XGo classfile for the LLAR formula class framework. The
-framework abstracts LLAR formula knowledge into a formula surface used directly
-inside the file.
+`_llar.gox` is the registered XGo classfile extension for an LLAR formula. The
+class framework maps it to `formula.ModuleF` and exposes the formula API inside
+the file. For example, `Libpng_llar.gox` is loaded as a class embedding
+`formula.ModuleF`.
+
+The generated class entrypoint calls `MainEntry` through
+`formula.XGot_ModuleF_Main`. Formula authors use the DSL declarations below;
+they do not call the generated entrypoint directly.
 
 | Surface | Purpose |
 |---|---|
 | `id` | declare the module path served by this formula |
 | `fromVer` | declare the first module version served by this formula |
-| `target` | declare and read the build matrix |
+| `target` | read the active build matrix |
 | `defaults` | set default option selections |
 | `filter` | reject invalid matrix selections |
-| `onRequire` | register the callback LLAR runs to find direct deps |
-| `onBuild` | register the callback LLAR runs to build and install |
-| `onTest` | register the callback LLAR runs to test installed output |
+| `onRequire` | register direct dependency discovery |
+| `onBuild` | register the build and install callback |
+| `onTest` | register the installed-output test callback |
 
-The formula surface is LLAR's domain knowledge exposed to formula authors.
-The concept is the build matrix; the formula name is `target`. Callbacks and
-filters read the active build matrix through `target`.
-
-The `on*` entries register callbacks. LLAR calls them at different phases:
-`onRequire` while resolving direct dependencies, `onBuild` when a module must
-be built, and `onTest` when the installed output should be checked.
+The callbacks run in separate phases: `onRequire` discovers direct dependencies,
+`onBuild` builds a module when its artifact is needed, and `onTest` verifies the
+root module when testing is requested.
 
 ## Shape
 
-```coffee
+```gox
 import "slices"
 
-id "pnggroup/libpng"  # module id
+id "pnggroup/libpng"  // module id
 
-fromVer "1.0.0"  # run formula from this version
+fromVer "1.0.0"  // first version served by this formula
 
 defaults {
     "zlib": "OFF",
 }
 
-onRequire (proj, deps) => {  # register dependency discovery
+onRequire (proj, deps) => {  // discover direct dependencies
     if slices.contains(target.options["zlib"], "ON") {
         deps.require "madler/zlib", "v1.3.1"
     }
 }
 
-onBuild (ctx, proj, out) => {  # register build steps
+onBuild ctx => {  // build and install
     ...
 }
 
-onTest (ctx, proj, out) => {  # register installed-output test
+onTest ctx => {  // verify installed output
     ...
 }
 ```
@@ -71,9 +72,9 @@ over from its version.
 ## Matrix Selection
 
 Formulae use `target` for the build matrix. They read the active matrix
-selection where it affects deps or build behavior.
+selection where it affects dependency discovery or build behavior.
 
-```coffee
+```gox
 import "slices"
 
 defaults {
@@ -87,7 +88,7 @@ onRequire (proj, deps) => {
     }
 }
 
-onBuild (ctx, proj, out) => {
+onBuild ctx => {
     if slices.contains(target.require["os"], "linux") {
         ...
     }
@@ -111,8 +112,8 @@ type Matrix struct {
 |---|---|
 | `Matrix` | Describes possible build matrix values. |
 | `target` | Exposes the selected values for one formula invocation. |
-| `target.require` | `map[string][]string`. Required dimensions such as `os`, `arch`, libc, ABI, or toolchain. Required values propagate through dependency resolution. Dependencies may ignore keys they do not read, but must not select conflicting values. |
-| `target.options` | `map[string][]string`. Option selections for the current module, such as `debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. A dependency may read the same option key if it supports that option; otherwise the option has no effect on that dependency. |
+| `target.require` | `map[string][]string`. Required dimensions such as `os`, `arch`, libc, ABI, or toolchain. Required values propagate through dependency resolution. |
+| `target.options` | `map[string][]string`. Option selections for the current module, such as `debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. |
 
 Use `slices.contains` to test whether a value is selected.
 
@@ -122,7 +123,7 @@ prebuild hint, not a schema. It does not declare legal values and does not set
 
 Use `filter` to remove invalid selections:
 
-```coffee
+```gox
 filter => {
     if slices.contains(target.require["os"], "darwin") &&
         slices.contains(target.require["arch"], "mips") {
@@ -137,30 +138,19 @@ part of that formula's matrix semantics.
 
 ## Discover Dependencies
 
-`onRequire` keeps dependency maintenance small: read upstream build files,
-translate dependency names to LLAR module ids, and declare direct deps. LLAR
-resolves transitives outside the formula.
+`onRequire` receives the project and a dependency collector. Read upstream build
+files, translate dependency names to LLAR module ids, and declare direct deps;
+LLAR resolves transitives outside the formula.
 
-```coffee
-func pkgID(name string) string {
-    switch name {
-    case "zlib":
-        return "madler/zlib"
-    case "libpng":
-        return "pnggroup/libpng"
-    }
-    return ""
-}
-
+```gox
 onRequire (proj, deps) => {
     cmake, err := proj.readFile("CMakeLists.txt")
     if err != nil {
         return
     }
 
-    # find_package(zlib REQUIRED) -> {name: "zlib", version: ""}
-    matches := findDeps(cmake)
-
+    // findDeps is a formula-local parser for the upstream build file.
+    matches := findDeps(string(cmake))
     for m in matches {
         id := pkgID(m.Name)
         if id == "" {
@@ -170,8 +160,6 @@ onRequire (proj, deps) => {
     }
 }
 ```
-
-Types used here:
 
 | Name | Type |
 |---|---|
@@ -183,14 +171,14 @@ Types used here:
 For Meson, read `meson.build`, then read `.wrap` when the version is pinned
 there:
 
-```coffee
+```gox
 onRequire (proj, deps) => {
     meson, err := proj.readFile("meson.build")
     if err != nil {
         return
     }
 
-    matches := findDeps(meson)
+    matches := findDeps(string(meson))
     for m in matches {
         if m.Version == "" {
             wrap, err := proj.readFile("subprojects/" + m.Name + ".wrap")
@@ -214,56 +202,43 @@ not guess how an upstream name maps to a module id.
 
 ## Build With CMake
 
-`onBuild` compiles and installs the project. `cmake.CMake` wraps CMake
-configure, build, and install commands.
+`cmake.CMake` wraps CMake configure, build, and install commands. The current
+formula context exposes the module's install directory as `ctx.outputDir` and a
+dependency's install directory as `ctx.outputDir(dep)`.
 
-```coffee
+```gox
 id "madler/zlib"
 
 fromVer "1.0.0"
 
-onBuild (ctx, proj, out) => {
-    installDir, err := ctx.outputDir()
-    if err != nil {
-        out.addErr err
-        return
-    }
+onBuild ctx => {
+    installDir := ctx.outputDir
 
     c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
     c.buildType "Release"
     c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
 
-    err = c.configure()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = c.build()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = c.install()
-    if err != nil {
-        out.addErr err
-        return
-    }
+    c.configure
+    c.build
+    c.install
 
-    out.setMetadata "-lz"
+    ctx.setMetadata "-lz"
 }
 ```
-
-Types used here:
 
 | Name | Type |
 |---|---|
 | `ctx` | `*Context` |
 | `ctx.SourceDir` | `string` |
-| `ctx.outputDir()` | `func() (string, error)` |
-| `out` | `*BuildResult` |
-| `out.addErr(err)` | `func(error)` |
-| `out.setMetadata(metadata)` | `func(string)` |
+| `ctx.outputDir` | `string` |
+| `ctx.outputDir(dep)` | `string` |
+| `ctx.setMetadata(metadata)` | `func(string)` |
 | `cmake.new(sourceDir, buildDir, installDir)` | `func(string, string, string) *cmake.CMake` |
+
+The CMake wrapper methods return no error. `configure`, `build`, and `install`
+panic when their command fails; LLAR converts a panic from a formula hook into a
+build error. XGo command-style calls omit parentheses when there are no
+arguments.
 
 Common CMake methods:
 
@@ -273,9 +248,9 @@ Common CMake methods:
 | `c.buildType(name)` | `func(string)` |
 | `c.define(key, value)` | `func(string, string)` |
 | `c.defineBool(key, value)` | `func(string, bool)` |
-| `c.configure(args...)` | `func(...string) error` |
-| `c.build(args...)` | `func(...string) error` |
-| `c.install(args...)` | `func(...string) error` |
+| `c.configure(args...)` | `func(...string)` |
+| `c.build(args...)` | `func(...string)` |
+| `c.install(args...)` | `func(...string)` |
 
 `c.use(root)` adds include, library, pkg-config, and CMake search paths for a
 dependency installed under `root`.
@@ -284,7 +259,7 @@ dependency installed under `root`.
 
 `autotools.AutoTools` wraps `configure`, `make`, and `make install`.
 
-```coffee
+```gox
 id "pnggroup/libpng"
 
 fromVer "1.0.0"
@@ -293,50 +268,26 @@ onRequire (proj, deps) => {
     deps.require "madler/zlib", "v1.2.11"
 }
 
-onBuild (ctx, proj, out) => {
-    installDir, err := ctx.outputDir()
-    if err != nil {
-        out.addErr err
-        return
-    }
-
+onBuild ctx => {
+    installDir := ctx.outputDir
     a := autotools.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
 
-    for _, dep := range proj.Deps {
-        depDir, err := ctx.outputDir(dep)
-        if err != nil {
-            out.addErr err
-            return
-        }
-        a.use depDir
+    for _, dep := range ctx.Proj.Deps {
+        a.use ctx.outputDir(dep)
     }
 
-    err = a.configure()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = a.build()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = a.install()
-    if err != nil {
-        out.addErr err
-        return
-    }
+    a.configure
+    a.build
+    a.install
 
-    out.setMetadata "-lpng"
+    ctx.setMetadata "-lpng"
 }
 ```
 
-Types used here:
-
 | Name | Type |
 |---|---|
-| `proj.Deps` | `[]module.Version` |
-| `ctx.outputDir(dep)` | `func(module.Version) (string, error)` |
+| `ctx.Proj.Deps` | `[]module.Version` |
+| `ctx.outputDir(dep)` | `string` |
 | `autotools.new(sourceDir, buildDir, installDir)` | `func(string, string, string) *autotools.AutoTools` |
 | `module.Version` | `struct { Path string; Version string }` |
 
@@ -345,53 +296,76 @@ Common Autotools methods:
 | Method | Type |
 |---|---|
 | `a.use(root)` | `func(string)` |
-| `a.configure(args...)` | `func(...string) error` |
-| `a.build(args...)` | `func(...string) error` |
-| `a.install(args...)` | `func(...string) error` |
+| `a.configure(args...)` | `func(...string)` |
+| `a.build(args...)` | `func(...string)` |
+| `a.install(args...)` | `func(...string)` |
 
 `a.configure()` passes `--prefix=<installDir>` when `installDir` is set.
 
 ## Metadata
 
-Metadata is package usage information. It is not the dependency list.
+Metadata describes how consumers link to the built package. It is separate from
+the dependency list and is set on the context:
 
-```coffee
-out.setMetadata "-lz"
-out.setMetadata "-lpng"
+```gox
+ctx.setMetadata "-lz"
 ```
 
-or:
+`setMetadata` replaces the current metadata value. Set it once after the build
+has produced the final value.
 
-```coffee
+For metadata generated by `pkg-config`, use the shell capture form:
+
+```gox
 c.use installDir
 capout => {
     exec "pkg-config", "--libs", "freetype2"
 }
-out.setMetadata output
+if lastErr != nil {
+    panic lastErr
+}
+ctx.setMetadata output
 ```
-
-Shell values used here:
 
 | Name | Type |
 |---|---|
 | `exec name, args...` | `func(string, ...string) error` |
-| `capout => { ... }` | `func(func()) (string, error)` |
+| `capout => { ... }` | captures command output in `output` |
 | `output` | `string` |
-| `lastErr` | `error` |
+| `lastErr` | `error` from the captured command |
+
+## Dependency Build Results
+
+When a formula needs metadata produced by a dependency, use
+`ctx.buildResult(dep)`:
+
+```gox
+onBuild ctx => {
+    if len(ctx.Proj.Deps) > 0 {
+        result, ok := ctx.buildResult(ctx.Proj.Deps[0])
+        if ok {
+            ctx.setMetadata result.metadata() + " -lDR"
+            return
+        }
+    }
+    ctx.setMetadata "-lDR_NO_DEP"
+}
+```
+
+`ctx.buildResult(dep)` returns `(BuildResult, bool)`. The boolean reports whether
+LLAR has a result for that dependency, and `result.metadata()` returns its
+metadata string.
 
 ## Test
 
-`onTest` runs after `onBuild` succeeds. It verifies the installed output and
-does not emit metadata.
+`onTest` receives the same `*Context` used for the module build. When testing is
+requested, LLAR runs the root formula's `onTest` after a successful build or
+after reusing a cached install result. `onTest` does not change the cached build
+metadata.
 
-```coffee
-onTest (ctx, proj, out) => {
-    installDir, err := ctx.outputDir()
-    if err != nil {
-        out.addErr err
-        return
-    }
-
+```gox
+onTest ctx => {
+    installDir := ctx.outputDir
     testSrc := ctx.SourceDir + "/tests"
     testBuild := ctx.SourceDir + "/_testbuild"
 
@@ -400,28 +374,34 @@ onTest (ctx, proj, out) => {
     tc.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
     tc.use installDir
 
-    err = tc.configure()
-    if err != nil {
-        out.addErr err
-        return
-    }
-    err = tc.build()
-    if err != nil {
-        out.addErr err
-        return
-    }
+    tc.configure
+    tc.build
 
     exec testBuild + "/cmtadd_check"
     if lastErr != nil {
-        out.addErr lastErr
+        panic lastErr
     }
 }
 ```
 
-Types used here:
+The callback surface is:
 
 | Name | Type |
 |---|---|
-| `onTest` | `func(*Context, *Project, *TestResult)` |
-| `out` | `*TestResult` |
-| `out.addErr(err)` | `func(error)` |
+| `onBuild` | `func(*Context)` |
+| `onTest` | `func(*Context)` |
+| `ctx.outputDir` | `string` |
+| `ctx.outputDir(dep)` | `string` |
+
+Use `panic lastErr` after an external `exec` when a non-zero exit status should
+fail the formula hook.
+
+## Version Comparator
+
+```gox
+compareVer (a, b) => {
+    return semver.Compare(a.Version, b.Version)
+}
+```
+
+Without `*_cmp.gox`, LLAR uses GNU version comparison.

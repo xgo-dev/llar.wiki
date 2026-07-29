@@ -72,7 +72,7 @@ onRequire (proj, deps) => {
     }
 }
 
-onBuild (ctx, proj, out) => {
+onBuild ctx => {
     if slices.contains(target.require["os"], "linux") {
         ...
     }
