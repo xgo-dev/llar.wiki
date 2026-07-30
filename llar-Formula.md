@@ -1,276 +1,290 @@
 LLAR Formula
 ====
 
-A formula is a `_llar.gox` build description for an upstream GitHub repository.
-It declares how that repository discovers direct dependencies, builds source,
-emits metadata, selects matrix variants, and tests installed output. A formula
-does not create a new package identity: its module id is the repository's
-`<owner>/<repo>` path. For example, a formula for `github.com/madler/zlib` uses
-the module id `madler/zlib`.
+An LLAR Formula describes how a versioned upstream project becomes an
+installable LLAR module. It connects four pieces of information:
 
-## Formula Classfile
+- which upstream repository and versions the Formula covers;
+- which direct dependencies each requested version uses;
+- how the source is built and installed;
+- how another project can consume and verify the installed result.
 
-`_llar.gox` is the registered XGo classfile extension for an LLAR formula. The
-class framework maps it to `formula.ModuleF` and exposes the formula API inside
-the file. For example, `Libpng_llar.gox` is loaded as a class embedding
-`formula.ModuleF`.
+A Formula is stored in a `_llar.gox` file. The file uses XGo syntax, but most of
+its content is ordinary Go plus a small LLAR-specific surface such as `id`,
+`fromVer`, `onRequire`, `onBuild`, and `onTest`.
 
-The generated class entrypoint calls `MainEntry` through
-`formula.XGot_ModuleF_Main`. Formula authors use the DSL declarations below;
-they do not call the generated entrypoint directly.
-
-| Surface | Purpose |
-|---|---|
-| `id` | declare the module path served by this formula |
-| `fromVer` | declare the first module version served by this formula |
-| `target` | read the active build matrix |
-| `defaults` | set default option selections |
-| `filter` | reject invalid matrix selections |
-| `onRequire` | register direct dependency discovery |
-| `onBuild` | register the build and install callback |
-| `onTest` | register the installed-output test callback |
-
-The callbacks run in separate phases: `onRequire` discovers direct dependencies,
-`onBuild` builds a module when its artifact is needed, and `onTest` verifies the
-root module when testing is requested.
-
-## Shape
+Here is the overall shape:
 
 ```coffee
-import "slices"
+id "example/libalpha"
 
-id "pnggroup/libpng"  // module id
-
-fromVer "1.0.0"  // first version served by this formula
-
-defaults {
-    "zlib": "OFF",
-}
-
-onRequire (proj, deps) => {  // discover direct dependencies
-    if slices.contains(target.options["zlib"], "ON") {
-        deps.require "madler/zlib", "v1.3.1"
-    }
-}
-
-onBuild ctx => {  // build and install
-    ...
-}
-
-onTest ctx => {  // verify installed output
-    ...
-}
-```
-
-`id` is the upstream GitHub repository's `<owner>/<repo>` path served by this
-formula.
-
-`fromVer` is the first module version served by this formula file. If a later
-formula for the same module has a higher `fromVer`, that later formula takes
-over from its version.
-
-## Matrix Selection
-
-Formulae use `target` for the build matrix. They read the active matrix
-selection where it affects dependency discovery or build behavior.
-
-```coffee
-import "slices"
-
-defaults {
-    "debug": "OFF",
-    "zlib": "OFF",
-}
+fromVer "v1.2.0"
 
 onRequire (proj, deps) => {
-    if slices.contains(target.options["zlib"], "ON") {
-        deps.require "madler/zlib", "v1.3.1"
-    }
+    // Read dependency information from the requested upstream version.
 }
 
 onBuild ctx => {
-    if slices.contains(target.require["os"], "linux") {
-        ...
+    // Build the source and install it into ctx.outputDir.
+}
+
+onTest ctx => {
+    // Build and run a consumer test against ctx.outputDir.
+}
+```
+
+`onBuild` is the only required hook. Dependency discovery, matrix selection,
+and installed-output tests are added when the project needs them.
+
+## Reading Formula Source
+
+XGo is a superset of Go, so normal Go declarations, expressions, control flow,
+imports, and calls remain valid. Formulae commonly use a few shorter XGo forms:
+
+```coffee
+data := os.readFile(path)!       // os.ReadFile(path), panic on error
+installDir := ctx.outputDir      // zero-argument OutputDir call
+ctx.setMetadata flags           // command-style method call
+onBuild ctx => { ... }          // lambda passed to onBuild
+```
+
+The lowercase spelling changes only the first letter of an exported Go name,
+so `os.readFile` resolves to `os.ReadFile` and `ctx.setMetadata` resolves to
+`ctx.SetMetadata`. The original Go spelling is also valid.
+
+The Formula file itself is a classfile. LLAR supplies the generated Go type,
+entrypoint, and base class, so the file has no `package main`, `main` function,
+or explicit Formula struct. Imports, types, constants, fields, and helper
+functions appear before the first Formula statement, normally before `id`.
+
+The rest of this page follows the order in which a Formula usually takes
+shape.
+
+## 1. Source And Module Identity
+
+An LLAR module id is the upstream GitHub repository path without the host name.
+The fictional repository `github.com/example/libalpha` therefore has the
+module id `example/libalpha`:
+
+```coffee
+id "example/libalpha"
+```
+
+Formula work begins from an exact upstream tag. Its build files show which
+build system, dependencies, install rules, package metadata, and consumer tests
+actually exist for that version. Those source files are the basis for the
+Formula; settings from another project are not assumed to apply.
+
+A module directory contains `versions.json` and one or more Formula versions:
+
+```text
+example/libalpha/
+  versions.json
+  v1.2.0/
+    Libalpha_llar.gox
+  v2.0.0/
+    Libalpha_llar.gox
+```
+
+The filename before the first underscore becomes the generated class name. It
+must be a valid Go identifier, which is why the example uses
+`Libalpha_llar.gox`.
+
+`fromVer` marks the first upstream version handled by that Formula:
+
+```coffee
+fromVer "v1.2.0"
+```
+
+If the next Formula starts at `v2.0.0`, the first Formula covers every selected
+version from `v1.2.0` up to, but not including, `v2.0.0`. `fromVer` is therefore
+a range boundary rather than a declaration for one exact version. Its value is
+a string literal because LLAR reads it while selecting the Formula.
+
+This range is important when dependencies are described: a build recipe can
+remain unchanged across several releases even though upstream changes a
+dependency version.
+
+## 2. Dependencies Across The Version Range
+
+`onRequire` provides the direct dependencies for the exact upstream version
+being requested. The `proj` value reads files from that version, while `deps`
+collects the dependencies found there:
+
+```coffee
+import "strings"
+
+onRequire (proj, deps) => {
+    data, err := proj.readFile("dependency-version.txt")
+    if err != nil {
+        return
     }
-    if slices.contains(target.options["debug"], "ON") {
-        ...
+
+    version := strings.trimSpace(string(data))
+    if version != "" {
+        deps.require "example/libbeta", version
     }
 }
 ```
 
-The build matrix space and the active target selection are different.
+Suppose `v1.2.0` records `v3.1.0` in that file and `v1.8.0` records `v3.4.0`.
+Both upstream versions can use the same Formula, while `onRequire` still
+returns the dependency chosen by each upstream release. A new Formula is only
+needed when the build recipe or another Formula boundary actually changes.
 
-```go
-type Matrix struct {
-    Require        map[string][]string
-    Options        map[string][]string
-    DefaultOptions map[string][]string
+Only direct dependencies belong here. LLAR resolves their transitive
+dependencies separately. When upstream uses a build-system name instead of an
+LLAR module id, the Formula contains the explicit mapping between those names;
+LLAR does not infer it.
+
+### The `versions.json` Fallback
+
+Dynamic discovery is not always possible. A dependency file may be absent from
+an older source release, or it may name a dependency without giving a version.
+`versions.json` provides a conservative fallback for those cases:
+
+```json
+{
+  "path": "example/libalpha",
+  "deps": {
+    "v1.2.0": [
+      {"path": "example/libbeta", "version": "v3.0.0"}
+    ],
+    "v1.8.0": [
+      {"path": "example/libbeta", "version": "v3.0.0"}
+    ]
+  }
 }
 ```
 
-| Name | Meaning |
-|---|---|
-| `Matrix` | Describes possible build matrix values. |
-| `target` | Exposes the selected values for one formula invocation. |
-| `target.require` | `map[string][]string`. Required dimensions such as `os`, `arch`, libc, ABI, or toolchain. Required values propagate through dependency resolution. |
-| `target.options` | `map[string][]string`. Option selections for the current module, such as `debug`, `shared`, `zlib`, or `tests`. Options are not global requirements. |
+The fallback does not need to follow the newest upstream dependency. In this
+example, `v3.0.0` is useful because it is known to work throughout the Formula
+range. `onRequire` still returns a newer version whenever the requested source
+records one.
 
-Use `slices.contains` to test whether a value is selected.
+Fallback entries are keyed by exact upstream version:
 
-`defaults {}` sets default selected values for `target.options` only. It is a
-prebuild hint, not a schema. It does not declare legal values and does not set
-`target.require`.
+- when `onRequire` returns usable versioned dependencies, that result is used;
+- when it returns a dependency with an empty version, the matching entry for
+  that source version can fill the version;
+- when it returns no usable dependencies, the complete entry for that source
+  version becomes the fallback.
 
-Use `filter` to remove invalid selections:
+`versions.json` is present even when all current versions can be discovered
+dynamically. Its `deps` object can be empty when no fallback is needed.
+
+## 3. Build Variants When They Matter
+
+Many projects build only one way and need no matrix code. When a build changes
+with the environment or a package choice, the selected values are available
+through `target`.
+
+`target.require` contains environment requirements that participate in
+dependency resolution, such as `os`, `arch`, ABI, libc, or toolchain.
+`target.options` contains choices owned by this package, such as static versus
+shared output or an optional feature.
+
+For example, a package with a `shared` option can provide a default and read
+the selected value during the build:
+
+```coffee
+import "slices"
+
+defaults {
+    "shared": "OFF",
+}
+
+onBuild ctx => {
+    shared := slices.contains(target.options["shared"], "ON")
+    // The selected value is passed to the verified upstream build option.
+}
+```
+
+`defaults` initializes package options; it does not define their legal values
+and does not set environment requirements. If only `ON` and `OFF` are valid,
+`filter` can reject other selections before dependency discovery or building:
 
 ```coffee
 filter => {
-    if slices.contains(target.require["os"], "darwin") &&
-        slices.contains(target.require["arch"], "mips") {
-        return false
+    for _, value := range target.options["shared"] {
+        if value != "ON" && value != "OFF" {
+            return false
+        }
     }
     return true
 }
 ```
 
-LLAR tracks the matrix keys actually read by the formula. Unread keys are not
-part of that formula's matrix semantics.
+The same selected `target` is visible to `filter`, `onRequire`, and `onBuild`.
+That allows an option to affect both the dependency set and the build command
+without maintaining two separate configurations.
 
-## Discover Dependencies
+## 4. Build And Install
 
-`onRequire` receives the project and a dependency collector. Read upstream build
-files, translate dependency names to LLAR module ids, and declare direct deps;
-LLAR resolves transitives outside the formula.
+`onBuild` turns the selected upstream source into an installed result. Its
+context provides the two directories that define this boundary:
 
-```coffee
-onRequire (proj, deps) => {
-    cmake, err := proj.readFile("CMakeLists.txt")
-    if err != nil {
-        return
-    }
+- `ctx.SourceDir` is the temporary checkout of the requested upstream tag;
+- `ctx.outputDir` is the install directory assigned to the current module.
 
-    // findDeps is a formula-local parser for the upstream build file.
-    matches := findDeps(string(cmake))
-    for m in matches {
-        id := pkgID(m.Name)
-        if id == "" {
-            continue
-        }
-        deps.require id, m.Version
-    }
-}
-```
+Build files can live under `ctx.SourceDir`, but the headers, libraries, tools,
+and package metadata that make up the final result are installed under
+`ctx.outputDir`.
 
-| Name | Type |
-|---|---|
-| `proj` | `*Project` |
-| `proj.readFile(path)` | `func(string) ([]byte, error)` |
-| `deps` | `*ModuleDeps` |
-| `deps.require(path, version)` | `func(string, string)` |
+### CMake
 
-For Meson, read `meson.build`, then read `.wrap` when the version is pinned
-there:
+The CMake helper models configure, build, and install as one workflow:
 
 ```coffee
-onRequire (proj, deps) => {
-    meson, err := proj.readFile("meson.build")
-    if err != nil {
-        return
-    }
-
-    matches := findDeps(string(meson))
-    for m in matches {
-        if m.Version == "" {
-            wrap, err := proj.readFile("subprojects/" + m.Name + ".wrap")
-            if err != nil {
-                continue
-            }
-            m.Version = findWrapVersion(wrap)
-        }
-
-        id := pkgID(m.Name)
-        if id == "" {
-            continue
-        }
-        deps.require id, m.Version
-    }
-}
-```
-
-`findDeps`, `findWrapVersion`, and `pkgID` are formula-local helpers. LLAR does
-not guess how an upstream name maps to a module id.
-
-## Build With CMake
-
-`cmake.CMake` wraps CMake configure, build, and install commands. The current
-formula context exposes the module's install directory as `ctx.outputDir` and a
-dependency's install directory as `ctx.outputDir(dep)`.
-
-```coffee
-id "madler/zlib"
-
-fromVer "1.0.0"
-
 onBuild ctx => {
     installDir := ctx.outputDir
+    buildDir := ctx.SourceDir + "/_build"
+    c := cmake.new(ctx.SourceDir, buildDir, installDir)
 
-    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
-    c.buildType "Release"
-    c.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
+    for _, dep := range ctx.Proj.Deps {
+        c.use ctx.outputDir(dep)
+    }
 
     c.configure
     c.build
     c.install
-
-    ctx.setMetadata "-lz"
 }
 ```
 
-| Name | Type |
+`c.use` adds an installed dependency to the build search paths. The dependency
+directory always comes from `ctx.outputDir(dep)`, so the Formula is independent
+of LLAR's cache layout.
+
+The current CMake methods return no value. They panic when configuration,
+building, or installation fails, and LLAR turns that panic into a Formula
+error. Build-system settings such as generators, policy versions, build types,
+toolchains, tests, or shared-library switches appear only when the selected
+upstream source requires them.
+
+Common CMake calls are:
+
+| Call | Meaning |
 |---|---|
-| `ctx` | `*Context` |
-| `ctx.SourceDir` | `string` |
-| `ctx.outputDir` | `string` |
-| `ctx.outputDir(dep)` | `string` |
-| `ctx.setMetadata(metadata)` | `func(string)` |
-| `cmake.new(sourceDir, buildDir, installDir)` | `func(string, string, string) *cmake.CMake` |
+| `cmake.new(source, build, install)` | create a CMake workflow |
+| `c.use(root)` | add an installed dependency to search paths |
+| `c.buildType(name)` | select a CMake build type |
+| `c.toolchain(path)` | set `CMAKE_TOOLCHAIN_FILE` |
+| `c.define(key, value)` | add a string cache definition |
+| `c.defineBool(key, value)` | add a boolean cache definition |
+| `c.configure(args...)` | configure with optional extra arguments |
+| `c.build(args...)` | build with optional extra arguments |
+| `c.install(args...)` | install with optional extra arguments |
 
-The CMake wrapper methods return no error. `configure`, `build`, and `install`
-panic when their command fails; LLAR converts a panic from a formula hook into a
-build error. XGo command-style calls omit parentheses when there are no
-arguments.
+### Autotools
 
-Common CMake methods:
-
-| Method | Type |
-|---|---|
-| `c.use(root)` | `func(string)` |
-| `c.buildType(name)` | `func(string)` |
-| `c.define(key, value)` | `func(string, string)` |
-| `c.defineBool(key, value)` | `func(string, bool)` |
-| `c.configure(args...)` | `func(...string)` |
-| `c.build(args...)` | `func(...string)` |
-| `c.install(args...)` | `func(...string)` |
-
-`c.use(root)` adds include, library, pkg-config, and CMake search paths for a
-dependency installed under `root`.
-
-## Build With Autotools
-
-`autotools.AutoTools` wraps `configure`, `make`, and `make install`.
+The equivalent Autotools flow uses an out-of-source build directory and the
+same assigned install directory:
 
 ```coffee
-id "pnggroup/libpng"
-
-fromVer "1.0.0"
-
-onRequire (proj, deps) => {
-    deps.require "madler/zlib", "v1.2.11"
-}
-
 onBuild ctx => {
     installDir := ctx.outputDir
-    a := autotools.new(ctx.SourceDir, ctx.SourceDir+"/_build", installDir)
+    buildDir := ctx.SourceDir + "/_build"
+    a := autotools.new(ctx.SourceDir, buildDir, installDir)
 
     for _, dep := range ctx.Proj.Deps {
         a.use ctx.outputDir(dep)
@@ -279,124 +293,242 @@ onBuild ctx => {
     a.configure
     a.build
     a.install
-
-    ctx.setMetadata "-lpng"
 }
 ```
 
-| Name | Type |
-|---|---|
-| `ctx.Proj.Deps` | `[]module.Version` |
-| `ctx.outputDir(dep)` | `string` |
-| `autotools.new(sourceDir, buildDir, installDir)` | `func(string, string, string) *autotools.AutoTools` |
-| `module.Version` | `struct { Path string; Version string }` |
+`a.configure` supplies `--prefix=<installDir>`, followed by any extra arguments.
+Like the CMake helper, `configure`, `build`, and `install` panic on failure.
+Steps such as `autoreconf` are separate commands when the selected source
+actually requires them.
 
-Common Autotools methods:
+### Other Commands
 
-| Method | Type |
-|---|---|
-| `a.use(root)` | `func(string)` |
-| `a.configure(args...)` | `func(...string)` |
-| `a.build(args...)` | `func(...string)` |
-| `a.install(args...)` | `func(...string)` |
-
-`a.configure()` passes `--prefix=<installDir>` when `installDir` is set.
-
-## Metadata
-
-Metadata describes how consumers link to the built package. It is separate from
-the dependency list and is set on the context:
+Formulae inherit gsh command execution. An unresolved command-style name is
+treated as an executable:
 
 ```coffee
-ctx.setMetadata "-lz"
+codegen! "--output", generatedDir
 ```
 
-`setMetadata` replaces the current metadata value. Set it once after the build
-has produced the final value.
+This is equivalent in shape to `exec.Command("codegen", "--output",
+generatedDir)`. Arguments remain separate strings; there is no shell to expand
+pipes, redirects, wildcards, command substitutions, or `&&`.
 
-For metadata generated by `pkg-config`, use the shell capture form:
+`exec` is useful when the executable name is stored in a value, contains
+punctuation, or collides with an XGo name:
 
 ```coffee
+exec "build-tool", "--generate", generatedDir
+lastErr!
+```
+
+Every command updates `lastErr`. The `!` form turns a non-nil error into a
+panic, which reaches the Formula boundary. When a command is checked manually,
+`lastErr` is read immediately because the next command replaces it.
+
+## 5. Consumer Metadata
+
+After installation, LLAR also needs to know how another project consumes the
+result. `ctx.setMetadata` stores that information. For a C or C++ library this
+usually means verified compiler and linker flags, preferably obtained from
+metadata installed by the project itself.
+
+The following fragment asks the installed package-config file for its public
+flags:
+
+```coffee
+import "strings"
+
 c.use installDir
 capout => {
-    exec "pkg-config", "--libs", "freetype2"
+    exec "pkg-config", "--cflags", "--libs", "libalpha"
 }
-if lastErr != nil {
-    panic lastErr
-}
-ctx.setMetadata output
+lastErr!
+ctx.setMetadata strings.trimSpace(output)
 ```
 
-| Name | Type |
-|---|---|
-| `exec name, args...` | `func(string, ...string) error` |
-| `capout => { ... }` | captures command output in `output` |
-| `output` | `string` |
-| `lastErr` | `error` from the captured command |
+This code belongs inside `onBuild`, after `c.install`. `capout` captures stdout
+as `output`; command failure is still reported through `lastErr`.
 
-## Dependency Build Results
+Metadata describes the current package's public consumer interface. It is not
+a dependency list or a build log. Dependency metadata is added only when the
+current package's public interface actually exposes that dependency. In that
+case, `ctx.buildResult(dep)` returns the dependency's build result and
+`result.metadata()` reads its consumer metadata.
 
-When a formula needs metadata produced by a dependency, use
-`ctx.buildResult(dep)`:
+## 6. Verify The Installed Result
 
-```coffee
-onBuild ctx => {
-    if len(ctx.Proj.Deps) > 0 {
-        result, ok := ctx.buildResult(ctx.Proj.Deps[0])
-        if ok {
-            ctx.setMetadata result.metadata() + " -lDR"
-            return
-        }
-    }
-    ctx.setMetadata "-lDR_NO_DEP"
-}
-```
-
-`ctx.buildResult(dep)` returns `(BuildResult, bool)`. The boolean reports whether
-LLAR has a result for that dependency, and `result.metadata()` returns its
-metadata string.
-
-## Test
-
-`onTest` receives the same `*Context` used for the module build. When testing is
-requested, LLAR runs the root formula's `onTest` after a successful build or
-after reusing a cached install result. `onTest` does not change the cached build
-metadata.
+`onTest` answers a different question from `onBuild`: can a consumer use what
+was installed? A useful test compiles or links a small consumer against
+`ctx.outputDir` and then runs or loads the result.
 
 ```coffee
 onTest ctx => {
     installDir := ctx.outputDir
-    testSrc := ctx.SourceDir + "/tests"
-    testBuild := ctx.SourceDir + "/_testbuild"
+    testSource := ctx.SourceDir + "/consumer"
+    testBuild := ctx.SourceDir + "/_consumer_build"
 
-    tc := cmake.new(testSrc, testBuild, testBuild+"/_out")
-    tc.buildType "Release"
-    tc.define "CMAKE_POLICY_VERSION_MINIMUM", "3.5"
+    tc := cmake.new(testSource, testBuild, "")
     tc.use installDir
+    for _, dep := range ctx.Proj.Deps {
+        tc.use ctx.outputDir(dep)
+    }
 
     tc.configure
     tc.build
 
-    exec testBuild + "/cmtadd_check"
-    if lastErr != nil {
-        panic lastErr
-    }
+    exec testBuild + "/alpha-check"
+    lastErr!
 }
 ```
 
-The callback surface is:
+The verification build has its own directory. This matters because LLAR can
+run `onTest` against either a fresh build or an existing cached installation;
+the scratch directory previously used by `onBuild` may not exist. `onTest`
+does not install the package again or replace its metadata.
 
-| Name | Type |
+Most tests fail at the first unsuccessful operation. When several independent
+checks are worth reporting together, their non-nil errors can instead be added
+to `ctx.Errs` before the hook returns.
+
+## 7. Run The Formula
+
+`llar test` exercises dependency discovery, matrix selection, installation,
+metadata, and `onTest` together:
+
+```sh
+llar test -v ./example/libalpha@v1.2.0
+```
+
+The `fromVer` boundary is the first useful test point. Other representative
+versions in the same range show whether `onRequire` follows upstream dependency
+changes without selecting a different Formula. Running the same version again
+also checks that `onTest` works with a cached installation.
+
+When explicit matrix values are involved, the test names every required
+environment dimension and package option:
+
+```sh
+llar test -v ./example/libalpha@v1.2.0 \
+  --os "$(go env GOOS)" --arch "$(go env GOARCH)" \
+  --option shared=ON
+```
+
+## Putting The Pieces Together
+
+The following fictional Formula combines the stages above. The filenames,
+dependency file, CMake option, package-config name, and consumer target are all
+placeholders for facts that would come from the selected upstream source.
+
+```coffee
+import (
+    "slices"
+    "strings"
+)
+
+id "example/libalpha"
+
+fromVer "v1.2.0"
+
+defaults {
+    "shared": "OFF",
+}
+
+filter => {
+    for _, value := range target.options["shared"] {
+        if value != "ON" && value != "OFF" {
+            return false
+        }
+    }
+    return true
+}
+
+onRequire (proj, deps) => {
+    data, err := proj.readFile("dependency-version.txt")
+    if err != nil {
+        return
+    }
+
+    version := strings.trimSpace(string(data))
+    if version != "" {
+        deps.require "example/libbeta", version
+    }
+}
+
+onBuild ctx => {
+    installDir := ctx.outputDir
+    buildDir := ctx.SourceDir + "/_build"
+    c := cmake.new(ctx.SourceDir, buildDir, installDir)
+
+    for _, dep := range ctx.Proj.Deps {
+        c.use ctx.outputDir(dep)
+    }
+
+    shared := slices.contains(target.options["shared"], "ON")
+    c.defineBool "LIBALPHA_SHARED", shared
+    c.configure
+    c.build
+    c.install
+
+    c.use installDir
+    capout => {
+        exec "pkg-config", "--cflags", "--libs", "libalpha"
+    }
+    lastErr!
+    ctx.setMetadata strings.trimSpace(output)
+}
+
+onTest ctx => {
+    installDir := ctx.outputDir
+    testSource := ctx.SourceDir + "/consumer"
+    testBuild := ctx.SourceDir + "/_consumer_build"
+
+    tc := cmake.new(testSource, testBuild, "")
+    tc.use installDir
+    for _, dep := range ctx.Proj.Deps {
+        tc.use ctx.outputDir(dep)
+    }
+    tc.configure
+    tc.build
+
+    exec testBuild + "/alpha-check"
+    lastErr!
+}
+```
+
+## Formula Surface At A Glance
+
+| Surface | Role |
 |---|---|
-| `onBuild` | `func(*Context)` |
-| `onTest` | `func(*Context)` |
-| `ctx.outputDir` | `string` |
-| `ctx.outputDir(dep)` | `string` |
+| `id "owner/repo"` | module id served by the Formula |
+| `fromVer "version"` | first upstream version in the Formula's range |
+| `defaults {...}` | default values for package options |
+| `filter => { ... }` | acceptance check for the selected matrix |
+| `onRequire (proj, deps) => { ... }` | direct dependencies for the requested upstream version |
+| `onBuild ctx => { ... }` | build and install into the assigned output directory |
+| `onTest ctx => { ... }` | build and run installed-output verification |
 
-Use `panic lastErr` after an external `exec` when a non-zero exit status should
-fail the formula hook.
+The hook values provide these commonly used members:
 
-## Version Comparator
+| Name | Meaning |
+|---|---|
+| `proj.readFile(path)` | read a file from the requested upstream version during `onRequire` |
+| `deps.require(path, version)` | add one direct dependency |
+| `target.require` | selected environment requirements as `map[string][]string` |
+| `target.options` | selected package options as `map[string][]string` |
+| `ctx.SourceDir` | temporary checkout of the requested upstream source |
+| `ctx.Proj.Deps` | resolved dependencies available to the build or test |
+| `ctx.outputDir` | current module's assigned install directory |
+| `ctx.outputDir(dep)` | installed output directory of a dependency |
+| `ctx.buildResult(dep)` | build result and availability of a dependency |
+| `ctx.setMetadata(value)` | set the current module's consumer metadata |
+| `ctx.Errs.add(err)` | accumulate a non-nil hook error |
+
+## Custom Version Ordering
+
+Most modules need no comparator; LLAR's default comparison handles numeric
+segments in ordinary version strings. A module whose real tags require another
+ordering can add one `_cmp.gox` file beside `versions.json`:
 
 ```coffee
 compareVer (a, b) => {
@@ -404,4 +536,5 @@ compareVer (a, b) => {
 }
 ```
 
-Without `*_cmp.gox`, LLAR uses GNU version comparison.
+Semantic-version comparison applies only when every relevant upstream tag and
+Formula boundary is valid semantic-version syntax.

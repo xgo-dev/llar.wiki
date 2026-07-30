@@ -21,7 +21,7 @@ pnggroup/libpng/
     Libpng_llar.gox        # formula from version 1.5.0
 ```
 
-`versions.json` gives LLAR the module path and a static direct-dependency
+`versions.json` gives LLAR the module path and a fallback direct-dependency
 table:
 
 ```json
@@ -36,12 +36,22 @@ table:
 ```
 
 - `path` is the module id for this directory.
-- `deps[version]` is the direct dependency list for that source version.
+- `deps[version]` is the conservative fallback dependency list for that exact
+  source version. It may intentionally use an older dependency version known
+  to work throughout the selected formula range.
 - If `onRequire` is missing or returns no deps, LLAR uses `deps[version]`.
 - If `onRequire` returns a dep with an empty version, LLAR fills it from
   `deps[version]`.
 - If the empty-version dep is not in `deps[version]`, LLAR does not invent a
   version.
+
+`fromVer` selects one formula for a range of upstream versions. Dependency
+versions can change inside that range without changing the build recipe.
+`onRequire` is therefore the preferred dependency source: LLAR runs it against
+the exact requested upstream version so it can read that version's build files
+or lock files and stay synchronized without adding a new formula for every
+dependency release. `versions.json` remains the verified conservative fallback,
+not a snapshot that must always follow the newest dependency.
 
 Module loading:
 
@@ -51,13 +61,13 @@ flowchart TD
     Module["open module directory: pnggroup/libpng"]
     Formula["select formula: max fromVer <= target version"]
     Require{"onRequire returns deps?"}
-    Static["use versions.json deps[target version]"]
+    Static["use conservative versions.json fallback for target version"]
     Fill["fill empty dep versions from versions.json"]
     MVS["resolve full graph with MVS"]
     Order["build deps before dependents"]
     Hit{"cache hit for module/version/matrix?"}
     Cached["use cached install result"]
-    Build["run selected formula onBuild"]
+    Build["run onBuild: build and install into ctx.outputDir"]
     Save["save installDir + metadata"]
     Result["build result"]
 
