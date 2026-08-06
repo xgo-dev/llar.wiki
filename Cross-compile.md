@@ -155,19 +155,20 @@ separate work.
 A default sysroot is an ordinary module selected by `crosscompile.Sysroot`:
 
 ```go
-func Sysroot(target formula.Matrix) (module.Version, bool)
+func Sysroot(targetOS, targetArch string) (module.Version, bool)
 ```
 
 The returned `module.Version` is the exact ordinary formula selected by the
-built-in target policy. The boolean is false for native targets and targets
-without built-in policy. `Sysroot` performs no module loading, network access,
-artifact lookup, or build work.
+built-in target policy. The boolean is false only when that OS/architecture
+pair has no built-in sysroot policy. `Sysroot` performs no module loading,
+network access, artifact lookup, or build work.
 
-The command composition layer calls `Sysroot` before ordinary module
-resolution, adds the returned version as a normal requirement, and retains
-that exact value for later result lookup and artifact build-input recording.
-The module loader does not import `crosscompile` or know that the requirement
-is a sysroot.
+The command composition layer extracts `os` and `arch` from the structured
+matrix and compares them with the build platform. Native builds skip
+`Sysroot`. Cross builds call it before ordinary module resolution, add the
+returned version as a normal requirement, and retain that exact value for
+later result lookup and artifact build-input recording. The module loader does
+not import `crosscompile` or know that the requirement is a sysroot.
 
 It uses the same target matrix as the requested build, so its `filter`, source
 selection, and output can distinguish architectures.
@@ -547,7 +548,8 @@ join the same build-input set.
 ```text
 cmd/llar/internal
         |
-        | crosscompile.Sysroot(target) -> (module.Version, bool)
+        | crosscompile.Sysroot(targetOS, targetArch)
+        |   -> (module.Version, bool)
         v
 internal/modules
         |
@@ -577,9 +579,10 @@ The modules exchange only the minimum data required at each boundary:
 ### Command Composition
 
 `cmd/llar/internal` is the composition root. It owns the order in which target
-policy and ordinary module loading are combined. It calls `Sysroot`, adds the
-returned version to the ordinary requirements, and passes the exact selected
-version into build orchestration.
+policy and ordinary module loading are combined. It extracts the target OS and
+architecture, skips automatic policy for a native build, calls `Sysroot` for a
+cross build, adds the returned version to the ordinary requirements, and
+passes the exact selected version into build orchestration.
 
 It does not own the built-in target table, parse sysroot metadata, prepare
 tools, or rewrite commands.
@@ -588,7 +591,6 @@ tools, or rewrite commands.
 
 `internal/build/crosscompile` owns:
 
-- comparing the active target with the build platform;
 - the built-in target and sysroot selection table;
 - target triples, CPU/ABI flags, and build-system projection facts;
 - parsing selected sysroot metadata during `New`;
