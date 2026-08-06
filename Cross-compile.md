@@ -1,426 +1,774 @@
-# Proposal: Cross-Compilation Sysroots and Command Rewriting
+# Cross Compilation Phase 1 Design
 
-## 1. Summary
+## Summary
 
-This proposal adds the minimum cross-compilation policy needed by LLAR:
+LLAR should support cross-building C-family libraries for a small built-in
+target set by composing three independent inputs:
 
-- select one ordinary Formula that provides the target sysroot;
-- combine the resolved sysroot metadata with a caller-provided Toolchain;
-- rewrite build commands for the selected target through scoped
-  `execbroker` middleware.
+- an already prepared LLVM Toolchain for the build host;
+- target information derived from the selected matrix;
+- an ordinary formula whose output is a target sysroot.
 
-The `crosscompile` package owns target policy and command rewriting. It does not
-resolve modules, build sysroots, acquire tools, execute commands, or manage
-artifacts. The first implementation uses LLVM supplied by the caller. Managed
-tool versions and downloads are a separate second phase.
+Phase 1 does not download or manage compiler tools. It resolves the target
+sysroot as a normal formula dependency, prepares target-specific CMake,
+Autotools, compiler, linker, and pkg-config settings, and applies those
+settings through the existing command broker. Formula configuration always
+takes precedence over LLAR defaults.
 
-## 2. Motivation
+This proposal replaces the earlier managed-toolchain experiment. Tool
+dependency management is a separate Phase 2 proposal.
 
-The design must support these workflows without requiring every Formula to
-repeat the same cross-compilation setup:
+## Motivation
 
-1. Build a Linux arm64 library on Linux amd64 using a fixed compatibility glibc
-   sysroot and an LLVM toolchain.
-2. Build a Darwin arm64 library on another supported host using a fixed macOS
-   SDK sysroot and an LLVM toolchain.
-3. Let a Formula provide its own CMake toolchain file, Autotools variables, or
-   compiler flags without LLAR overwriting that configuration.
-4. Pass unknown OS and architecture matrix values through to a Formula even
-   when LLAR has no built-in cross-compilation policy for them.
+The design is grounded in three workflows:
 
-Today, a Formula can configure each build system manually. That works, but it
-duplicates target triples, sysroot handling, tool selection, and host-path
-isolation across Formulas. The common need is one built-in policy that can fill
-in missing cross-compilation information while preserving explicit Formula
-configuration.
+1. Build Linux arm64 libraries on Linux amd64 using Clang and a glibc sysroot
+   selected for Linux arm64.
+2. Build macOS arm64 libraries on Linux arm64 using Clang, `ld64.lld`, and a
+   macOS SDK sysroot, then run the relocated artifacts on macOS arm64.
+3. Build libraries for ESP32 and ESP32-C3 without requiring ESP-IDF by using
+   the Espressif-capable LLVM targets and a newlib sysroot.
 
-## 3. Goals
+The Linux and macOS workflows have been validated with real dynamic-library
+builds. The resulting ELF and Mach-O files did not retain build-workspace or
+sysroot paths, and the target loaders resolved their runtime libraries after
+the artifacts were moved.
 
-- Select a fixed sysroot Formula from the active target matrix.
-- Treat sysroots as ordinary modules with ordinary transitive dependencies.
-- Rewrite CMake, Autotools, direct compiler and binutils commands, linker-driver
-  invocations, and `pkg-config` for supported cross targets.
-- Keep Toolchain preparation independent from target policy.
-- Apply rewriting only within the active build execution scope.
-- Preserve native-build behavior and explicit Formula configuration.
-- Record the exact selected sysroot version as a generic artifact build input.
+The common need is: given a target OS and architecture, LLAR must select the
+target development environment and project it into each supported build
+system without treating the sysroot and compiler distribution as one package.
 
-## 4. Out of Scope
+## Definitions
 
-- Downloading, installing, selecting, or upgrading compiler toolchains.
-- Defining Toolchain Formula files or a universal tool-component schema.
-- Producing or automatically uploading prebuilt sysroot artifacts.
-- Running target binaries or providing emulators.
-- Adding cross-compilation APIs to `x/cmake` or `x/autotools`.
-- Rejecting every unknown target before matrix tracking can determine whether a
-  Formula handled it.
-- Implementing ESP32 and ESP32-C3 rewriting in the first implementation.
+**Build platform** is the OS and architecture on which LLAR and build tools
+run.
 
-## 5. Target Policy
+**Target platform** is the selected `os` and `arch` in `formula.Matrix`.
+An empty `os` denotes a bare-metal target.
 
-The active matrix remains the source of target OS and architecture. Formula
-matrix declarations are not expanded into a global libc matrix.
+**Cross build** means the target platform does not equal the build platform.
+Phase 1 performs no automatic cross configuration when they are equal.
 
-| Target | Phase-one behavior | Sysroot kind |
-|---|---|---|
-| Host OS and host architecture | No automatic rewrite | None |
-| Linux amd64, when host differs | Built-in policy | Fixed glibc compatibility sysroot |
-| Linux arm64, when host differs | Built-in policy | Fixed glibc compatibility sysroot |
-| Darwin amd64, when host differs | Built-in policy | Fixed macOS SDK sysroot |
-| Darwin arm64, when host differs | Built-in policy | Fixed macOS SDK sysroot |
-| No OS, `esp32` | Deferred | `github.com/goplus/newlib` |
-| No OS, `esp32c3` | Deferred | Not yet selected |
-| Any other target | Pass through without automatic policy | None |
+**Sysroot formula** is an ordinary formula whose output contains the target
+headers, link-time libraries, startup objects when applicable, and other
+target development files. It is not a special formula class.
 
-Compatibility sysroot versions are fixed policy values. `Sysroot` must never
-resolve `latest`, because a newer libc or SDK can raise the minimum runtime
-version of produced binaries.
+**Build inputs** are module versions that affect an artifact. They include
+ordinary target dependencies and the active sysroot formula. Phase 2 can add
+tool dependencies to the same set.
 
-For the phase-one compiler policy, Linux uses the conventional
-`x86_64-linux-gnu` and `aarch64-linux-gnu` target triples. Darwin uses
-`x86_64-apple-darwin` and `arm64-apple-darwin`. Deployment-version flags and the
-exact sysroot Formula versions remain open decisions.
+## Goals
 
-An unsupported target is not an immediate error. LLAR continues to pass its OS
-and architecture matrix values to the Formula, and `Use` returns an empty
-patch. A later matrix tracker can reject the build when it can prove that
-neither LLAR nor the Formula handled the target.
+- Support the six built-in target combinations defined by this proposal.
+- Keep sysroot selection independent from compiler distribution management.
+- Reuse ordinary formula loading, MVS, build results, and artifact handling.
+- Inject complete cross information for CMake, Autotools, direct compiler
+  commands, link commands issued through compiler drivers, and pkg-config.
+- Prevent target builds from finding host headers and libraries accidentally.
+- Let formulas override every LLAR-provided default.
+- Preserve multiple artifact variants built from different build inputs
+  without adding sysroot-specific fields to the logical cache key.
 
-## 6. Sysroot Formula Contract
+## Out of Scope
 
-A sysroot is an ordinary Formula. It does not use `_libc.gox`, a special module
-class, or a separate dependency resolver.
+- Downloading, installing, updating, or selecting versions of LLVM tools.
+- Modeling build tools as host dependencies. This belongs to Phase 2.
+- Automating how prebuilt sysroot archives are produced or uploaded.
+- Packaging a target libc for deployment with ordinary library artifacts.
+- ESP-IDF integration, board support packages, bootloaders, flash layouts,
+  board linker scripts, and final firmware images.
+- Emulation or automatic execution of target binaries during `onTest`.
+- Automatic sysroot or target injection for unsupported target combinations.
+- Detecting that a formula ignored an unsupported matrix. A future matrix
+  tracker may turn an unhandled target into an error.
+- Bare-metal `amd64` and `arm64` policies.
+- Choosing among multiple libc implementations through a matrix dimension.
 
-Its build result must expose parseable C/C++ metadata containing the restored
-sysroot directory. The canonical form is:
+## Target Selection
 
-```text
---sysroot=<dir>
+### Structured Matrix Input
+
+Target selection uses the existing structured matrix. LLAR must read `os` and
+`arch` from `Matrix.Require`; it must not recover them by splitting
+`Matrix.Combinations()[0]`.
+
+The selected matrix is already injected into each formula before `filter` and
+`onRequire`. Formulas continue to read it through:
+
+```go
+target.require["os"]
+target.require["arch"]
 ```
 
-The existing `metadata/cc` parser extracts the directory. Other metadata flags
-remain normal Formula metadata; `crosscompile` receives only the selected
-sysroot Formula's raw metadata, not a merged dependency metadata string.
+The encoded matrix string remains useful for display and logical artifact
+lookup, but it is not a source of target semantics.
 
-Sysroot selection has one explicit API:
+### Built-In Target Set
+
+Phase 1 recognizes exactly these target combinations:
+
+| Matrix | Target family | Default sysroot formula | Compiler target |
+|---|---|---|---|
+| `amd64-linux` | Linux | fixed glibc formula version | `x86_64-linux-gnu` |
+| `arm64-linux` | Linux | fixed glibc formula version | `aarch64-linux-gnu` |
+| `amd64-darwin` | macOS | fixed macOS SDK formula version | policy-defined Apple x86_64 target |
+| `arm64-darwin` | macOS | fixed macOS SDK formula version | policy-defined Apple arm64 target |
+| `esp32` | bare metal | fixed `goplus/newlib` version | `xtensa-esp-elf`, `-mcpu=esp32` |
+| `esp32c3` | bare metal | fixed embedded libc formula version, to be selected | `riscv32-esp-unknown-elf` plus ESP32-C3 ISA and ABI flags |
+
+The table is a list, not a Cartesian product. For example, `esp32-linux` and
+`esp32-darwin` are not built-in targets.
+
+Default formula versions are fixed policy values. LLAR must never resolve a
+default sysroot by requesting `latest`.
+
+### Native Builds
+
+If build OS/arch equals target OS/arch, LLAR performs no automatic action:
+
+- no hidden default sysroot dependency;
+- no compiler or linker rewrite;
+- no CMake or Autotools cross settings;
+- no pkg-config sysroot isolation.
+
+This is deliberate. Phase 1 does not use an older glibc or SDK to change the
+compatibility baseline of a native build.
+
+### Unsupported Targets
+
+For every other `os`/`arch` combination, LLAR passes the selected matrix to the
+formula and does nothing else. It does not reject the matrix merely because it
+has no built-in policy.
+
+For example, an empty OS with `arch=amd64` is visible to the formula but does
+not receive a bare-metal amd64 target triple or default libc.
+
+If the formula defines `filter`, its existing filter behavior remains in
+effect. If it does not handle the matrix, Phase 1 does not attempt to infer
+that omission. Matrix-use tracking and the future unhandled-target error are
+separate work.
+
+## Default Sysroot Formulas
+
+### Ordinary Formula Contract
+
+A default sysroot is an ordinary module selected by `crosscompile.Sysroot`:
 
 ```go
 func Sysroot(target formula.Matrix) (module.Version, bool)
 ```
 
-`target` is the active, resolved build matrix. The returned `module.Version` is
-the exact ordinary Formula selected by built-in policy. The boolean is false
-for a native build, an unsupported target, or a deferred target. `Sysroot` is a
-pure policy lookup: it performs no module loading, network access, artifact
-lookup, or build work.
+The returned `module.Version` is the exact ordinary formula selected by the
+built-in target policy. The boolean is false for native targets and targets
+without built-in policy. `Sysroot` performs no module loading, network access,
+artifact lookup, or build work.
 
-The caller adds the returned version to ordinary module resolution and retains
-that exact value. Build must later locate the result by that value. It must not
-search for a hard-coded module path such as `glibc`, infer the sysroot from an
-arbitrary dependency, or install process-global default metadata.
+The command composition layer calls `Sysroot` before ordinary module
+resolution, adds the returned version as a normal requirement, and retains
+that exact value for later result lookup and artifact build-input recording.
+The module loader does not import `crosscompile` or know that the requirement
+is a sysroot.
 
-## 7. Toolchain Contract
+It uses the same target matrix as the requested build, so its `filter`, source
+selection, and output can distinguish architectures.
 
+The formula installs a development sysroot below its output directory and
+publishes C/C++ metadata containing a parseable sysroot flag. For example:
+
+```go
+onBuild ctx => {
+    sysrootDir := ctx.outputDir()
+    // Install or extract the target development files into sysrootDir.
+    ctx.setMetadata "--sysroot=" + sysrootDir
+}
+```
+
+The sysroot may be a nested directory if its metadata points to that nested
+directory. Consumers use the parsed path rather than assuming that the module
+output root is itself the sysroot.
+
+The existing `metadata/cc` parser owns interpretation of raw C/C++ metadata.
+It returns the sysroot directory as structured data. Target projection then
+chooses `--sysroot`, `-isysroot`, `CMAKE_SYSROOT`, or
+`CMAKE_OSX_SYSROOT` as appropriate.
+
+### Platform Meaning
+
+For Linux, the default sysroot provides glibc headers, startup objects,
+link-time libraries, the dynamic-loader ABI, and target library search roots.
+It is used only while building. Ordinary library artifacts do not bundle
+glibc.
+
+For Darwin, the default sysroot is a macOS SDK. It provides headers,
+frameworks, and `.tbd` link stubs. The produced Mach-O records canonical
+system install names and is loaded by the target macOS runtime. LLAR does not
+bundle `libSystem` or dyld.
+
+For ESP32, the default sysroot is newlib from the
+`github.com/goplus/newlib` source repository. It provides the target C library
+and development files. The initial ESP32-C3 default remains an open policy
+choice between a compatible newlib build and picolibc. Boot code and
+board-specific final-link inputs remain application responsibilities.
+
+Picolibc is a viable Xtensa and RISC-V alternative, but Phase 1 defines only
+one default sysroot per built-in target and does not add a libc selection
+mechanism.
+
+### Resolution And Build Order
+
+The default sysroot requirement participates in module resolution so its
+version is visible as an ordinary module version.
+
+After resolution, the selected sysroot is a platform prerequisite. LLAR must
+build or restore it before every ordinary target module that consumes it. It
+is not sufficient to append the sysroot only to the root module's dependency
+list and rely on incidental DFS order.
+
+The sysroot formula itself does not consume its own output. LLVM target
+settings may be active while building a sysroot from source, but the default
+sysroot becomes active only after that formula has produced or restored its
+build result.
+
+Every downstream artifact built with the sysroot records that sysroot module
+version in its build inputs, even if the sysroot is not a source-level
+dependency declared by that downstream formula.
+
+## Phase 1 Toolchain Contract
+
+Phase 1 receives an already prepared LLVM Toolchain. It does not acquire one.
 Toolchains are concrete objects, such as `llvm.Toolchain`, `gcc.Toolchain`, or
-`rust.Toolchain`. Each consumer defines the smallest interface it needs. The
-same concrete object may therefore satisfy a dependency-management interface
-and a separate build-consumer interface without a shared universal schema.
-
-For C-family command rewriting, `crosscompile` consumes only these facts:
+`rust.Toolchain`; consumers define only the interface they need. The C-family
+cross-compilation consumer requires:
 
 ```go
 type Toolchain interface {
-	CC() string
-	CXX() string
-	Archiver() string
-	Ranlib() string
-	NM() string
-	Strip() string
+    CC() string
+    CXX() string
+    Archiver() string
+    Ranlib() string
+    NM() string
+    Strip() string
 }
 ```
 
-These methods identify already prepared host executables. They do not download
-tools, describe tool versions, return middleware, or decide target flags.
-Compiler and linker version management belongs to the later tool-dependency
-phase.
+For the Phase 1 LLVM policy, those methods identify prepared host executables
+equivalent to:
 
-The interface intentionally does not model every possible tool or language.
-Another consumer can define another narrow interface against the same concrete
-Toolchain. A raw-linker method is not included until its use is settled; the
-phase-one LLVM policy links through the compiler driver and may select LLD with
-`-fuse-ld=lld`.
+```text
+clang
+clang++
+llvm-ar
+llvm-ranlib
+llvm-nm
+llvm-strip
+lld target drivers, including ld64.lld for Darwin
+```
 
-## 8. Prepared Rewriter API
+Linux and Darwin targets use LLVM target support available in an ordinary
+cross-capable LLVM distribution. Darwin linking selects LLD with
+`-fuse-ld=lld`, causing Clang to use the Mach-O `ld64.lld` driver.
 
-After the exact sysroot result has been built or restored, build constructs a
-prepared rewriter. When `Sysroot` reports false, build skips Toolchain
-preparation, `New`, and middleware installation entirely.
+Classic ESP32 requires an LLVM build with Espressif Xtensa support. A generic
+LLVM installation that does not register Xtensa does not satisfy the Phase 1
+tool contract for `esp32`. ESP32-C3 requires the appropriate RISC-V target and
+ESP ABI support.
+
+For a built-in cross target, missing tools or missing target support is an
+error. For an unsupported target, LLAR performs no LLVM validation because the
+formula owns the build configuration.
+
+The Toolchain does not return middleware, select a sysroot, or decide target
+flags. Phase 2 will manage tool versions and dependencies while preserving the
+target and sysroot projection defined here.
+
+## Cross Information Injection
+
+### Core Rule
+
+For a built-in cross target, LLAR constructs one target configuration from:
+
+```text
+target OS and arch
++ target triple and CPU/ABI flags
++ resolved sysroot metadata
++ prepared LLVM Toolchain facts
+```
+
+After the selected sysroot has been built or restored, build prepares one
+rewriter:
 
 ```go
 func New(
-	target formula.Matrix,
-	toolchain Toolchain,
-	sysrootMetadata string,
+    target formula.Matrix,
+    toolchain Toolchain,
+    sysrootMetadata string,
 ) (*CrossCompile, error)
 ```
 
-`New` performs all fallible preparation. It validates the selected target,
-parses `sysrootMetadata` through `metadata/cc`, derives target and host facts,
-and prepares any generated CMake toolchain content. This keeps `Use` free of
-errors and filesystem preparation.
+`New` parses the selected formula's raw C/C++ metadata, derives target facts,
+and performs fallible preparation before command execution. Build supplies the
+metadata from the exact `module.Version` returned by `Sysroot`; it does not
+search for a hard-coded `glibc` module or install process-global sysroot
+metadata.
 
-Commands and patches use a build-system-neutral contract:
+The prepared value rewrites commands through one neutral contract:
 
 ```go
 type Command struct {
-	Name string
-	Args []string
-	Env  []string
-	Dir  string
+    Name string
+    Args []string
+    Env  []string
+    Dir  string
 }
 
 type Patch struct {
-	Name       string
-	PrependArg []string
-	AppendArg  []string
-	SetEnv     map[string]string
-	PrependEnv map[string][]string
+    Name       string
+    PrependArg []string
+    AppendArg  []string
+    SetEnv     map[string]string
+    PrependEnv map[string][]string
 }
 
 func (c *CrossCompile) Use(cmd Command) Patch
 ```
 
-An empty field means no change. `Use` does not execute the command and does not
-mutate `cmd`. Build adapts the patch to a scoped `execbroker` middleware:
+`Use` does not execute the command or return an error. Build adapts the Patch
+to scoped `execbroker` middleware for the current formula build. Formula
+commands, gsh commands, and build-system helpers therefore see the same target
+environment without process-global cross-compilation state.
 
-1. replace the executable when `Name` is non-empty;
-2. prepend and append arguments in the order returned;
-3. prepend list-valued environment entries;
-4. apply scalar environment values from `SetEnv`.
+`crosscompile` does not execute commands, download or prepare tools, resolve
+module graphs, build sysroots, or understand artifact storage.
 
-The middleware is installed only for the current Formula build and restored at
-that boundary. Toolchain objects never own or return this middleware.
+### Formula Precedence
 
-## 9. Module Relationships and Execution Flow
+Formula configuration wins field by field. LLAR supplies defaults only when a
+formula has not supplied the corresponding setting.
+
+The following are explicit formula configuration:
+
+- a `CMAKE_TOOLCHAIN_FILE` supplied through `CMake.Toolchain` or configure
+  arguments;
+- explicit compiler, binutils, target, sysroot, `--host`, or `--build`
+  settings in command arguments or environments;
+- custom compiler paths or target-prefixed command names.
+
+An explicit CMake toolchain file disables LLAR's generated CMake toolchain
+file for that configure command. LLAR must not merge half of its compiler
+policy into an arbitrary toolchain file.
+
+The default sysroot module may already have been resolved before formula build
+hooks reveal custom command configuration. Phase 1 guarantees precedence of
+the emitted command settings; it does not define a generic mechanism for
+removing an unused default sysroot requirement.
+
+### CMake
+
+Unless the formula supplies a toolchain file, LLAR adds a generated toolchain
+file to CMake configure commands. The file is specific to the active build and
+does not live inside a managed LLVM installation.
+
+Common settings include:
+
+```cmake
+set(CMAKE_C_COMPILER clang)
+set(CMAKE_CXX_COMPILER clang++)
+set(CMAKE_AR llvm-ar)
+set(CMAKE_RANLIB llvm-ranlib)
+set(CMAKE_NM llvm-nm)
+set(CMAKE_STRIP llvm-strip)
+set(CMAKE_C_COMPILER_TARGET <target-triple>)
+set(CMAKE_CXX_COMPILER_TARGET <target-triple>)
+```
+
+Linux adds:
+
+```cmake
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR <x86_64-or-aarch64>)
+set(CMAKE_SYSROOT <sysroot>)
+```
+
+Darwin adds:
+
+```cmake
+set(CMAKE_SYSTEM_NAME Darwin)
+set(CMAKE_OSX_ARCHITECTURES <x86_64-or-arm64>)
+set(CMAKE_OSX_SYSROOT <sysroot>)
+set(CMAKE_OSX_DEPLOYMENT_TARGET <policy-version>)
+```
+
+Darwin compiler-driver link flags select LLD. They apply to executable,
+shared-library, and module-library links.
+
+ESP32 and ESP32-C3 add:
+
+```cmake
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR <xtensa-or-riscv32>)
+set(CMAKE_SYSROOT <sysroot>)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+```
+
+The static-library try-compile mode prevents CMake compiler checks from
+requiring startup code, a board linker script, or a bootloader.
+
+Cross CMake discovery must not fall back to host development roots. The
+generated configuration sets find-root behavior so that programs are found on
+the build host while libraries, headers, and packages are found only in the
+target sysroot and target dependency prefixes.
+
+No cross-compilation API is added to `x/cmake`; its existing commands pass
+through the same scoped `execbroker` path.
+
+### Autotools
+
+For Autotools configure commands, LLAR supplies:
 
 ```text
-cmd/llar/internal              composition root
+CC=clang
+CXX=clang++
+AR=llvm-ar
+RANLIB=llvm-ranlib
+NM=llvm-nm
+STRIP=llvm-strip
+--host=<target canonical tuple>
+--build=<build canonical tuple>
+```
+
+The target triple, CPU/ABI settings, and sysroot are added to the appropriate
+compiler, preprocessor, and linker flags. An explicit formula value is not
+duplicated or replaced.
+
+The build tuple should come from a canonical host detector such as the
+project's `config.guess`, not from concatenating Go OS and architecture names.
+
+No cross-compilation API is added to `x/autotools`; its existing commands pass
+through the same scoped `execbroker` path.
+
+### pkg-config
+
+Cross builds must isolate pkg-config from host defaults:
+
+```text
+PKG_CONFIG_SYSROOT_DIR=<sysroot>
+PKG_CONFIG_LIBDIR=<target sysroot and target dependency pkg-config dirs>
+```
+
+`PKG_CONFIG_LIBDIR` excludes host default directories. If there are no target
+pkg-config directories, the projection must still prevent fallback to the
+host database; the implementation must verify the required representation for
+each supported pkg-config implementation.
+
+### Direct Compiler Commands
+
+The command broker recognizes generic compiler and LLVM binutils command names
+used directly by formulas. It rewrites only generic names covered by the
+default policy and leaves absolute paths and target-prefixed custom commands
+unchanged.
+
+Compiler-driver commands receive:
+
+```text
+--target=<target-triple>
+<target CPU/ABI flags>
+<target-specific sysroot flag>
+<target linker selection when required>
+```
+
+Darwin projects receive `-isysroot` and LLD selection. Linux and bare-metal
+projects receive the compiler's `--sysroot` form. Direct invocation of a raw
+platform linker is not required by Phase 1; compiler drivers own final linker
+selection.
+
+## Artifact Build Inputs
+
+### Logical Key
+
+The logical artifact lookup key remains:
+
+```text
+module + version + matrix
+```
+
+Sysroot versions are not appended to this public key.
+
+### Variant Record
+
+An artifact variant records a canonical, sorted build-input set. A serialized
+record is conceptually:
+
+```json
+{
+  "source": {"type": "...", "url": "..."},
+  "type": "tar.gz",
+  "checksum": "...",
+  "build_inputs": [
+    "goplus/glibc@2.17",
+    "madler/zlib@v1.3.1"
+  ]
+}
+```
+
+The artifact module stores module-version facts. It does not classify an input
+as a sysroot, tool, or ordinary library.
+
+The build layer computes the expected inputs. The cache layer requests the
+artifact variant whose recorded input set exactly matches. Input ordering does
+not affect equality.
+
+The comparison occurs before downloading a remote payload when the backend can
+read the lightweight artifact record independently.
+
+### Multiple Variants
+
+One logical key may have multiple artifact variants. For example, the same
+module, version, and matrix may have been built once with glibc 2.17 and once
+with glibc 2.28.
+
+Backends may use a digest of the canonical build-input set as an internal
+variant identifier, but that digest is an artifact implementation detail, not
+a new user-visible matrix or cache-key dimension.
+
+If no candidate has matching build inputs, the result is a cache miss. A
+mismatch is not a corrupted-artifact error.
+
+Existing artifacts that do not record build inputs cannot prove compatibility
+with a non-empty expected input set and therefore do not match such a request.
+
+Tool identities are not synthesized from `clang --version` in Phase 1. When
+tools become module dependencies in Phase 2, their selected module versions
+join the same build-input set.
+
+## Module Boundaries
+
+### Relationship
+
+```text
+cmd/llar/internal
         |
         | crosscompile.Sysroot(target) -> (module.Version, bool)
         v
-internal/modules               ordinary module resolution
+internal/modules
         |
-        | resolved sysroot requirement as module.Version data
+        | ordinary resolution, including the selected version
         v
-internal/build                 build orchestration
+internal/build
         |
-        | build/restore exact sysroot result
-        | prepare concrete Toolchain
-        | crosscompile.New(target, toolchain, metadata)
+        | build/restore the exact sysroot result
+        | prepare a concrete Toolchain
+        | crosscompile.New(target, toolchain, result.Metadata())
         v
-internal/build/crosscompile    target policy and command rewriting
+internal/build/crosscompile
         |
         | Use(Command) -> Patch
         v
-internal/execbroker            scoped command execution
+internal/execbroker
 ```
 
-The dependency direction is deliberate:
+The modules exchange only the minimum data required at each boundary:
 
-| Module | Owns | Must not own |
-|---|---|---|
-| `cmd/llar/internal` | Composition and passing the selected version | Target/libc mapping tables |
-| `internal/modules` | Ordinary resolution and exact module versions | `crosscompile` imports or libc knowledge |
-| `internal/build` | Build order, exact result lookup, Toolchain preparation, patch composition, artifact inputs | Target/sysroot selection policy |
-| `internal/build/crosscompile` | Target triples, CPU/ABI policy, sysroot selection, generated CMake content, command patches | Module loading, downloads, execution, artifact access |
-| Concrete Toolchain | Prepared tool locations and later version/dependency facts | Target policy, sysroot selection, middleware |
-| Artifact/cache code | Generic build-input records and cache validation | libc-specific fields or target policy |
+- `cmd/llar/internal` passes an ordinary `module.Version` into module loading;
+- module loading returns ordinary resolved modules and versions;
+- build passes one Toolchain interface and one raw metadata string to
+  `crosscompile.New`;
+- `crosscompile.Use` returns a Patch containing only command changes.
 
-Passing `module.Version` and raw metadata across these boundaries avoids
-injecting a resolver, Formula, build result, or artifact store into
-`crosscompile`.
+### Command Composition
 
-## 10. Rewrite Behavior
+`cmd/llar/internal` is the composition root. It owns the order in which target
+policy and ordinary module loading are combined. It calls `Sysroot`, adds the
+returned version to the ordinary requirements, and passes the exact selected
+version into build orchestration.
 
-### 10.1 Common Rules
+It does not own the built-in target table, parse sysroot metadata, prepare
+tools, or rewrite commands.
 
-- Native and unsupported targets do not install a rewriter.
-- Existing unrelated command arguments and environment values are preserved.
-- Automatic values fill missing cross-compilation facts; they do not duplicate
-  an equivalent target, sysroot, host, or toolchain setting.
-- Explicit Formula configuration has priority over automatic policy.
-- Target and sysroot flags are applied to both compilation and compiler-driver
-  link invocations.
+### CrossCompile
 
-### 10.2 CMake
+`internal/build/crosscompile` owns:
 
-For a CMake configure invocation, `Use` appends one generated
-`CMAKE_TOOLCHAIN_FILE` when the Formula has not supplied one. CMake build,
-install, and script invocations are not configure invocations and are left
-unchanged.
+- comparing the active target with the build platform;
+- the built-in target and sysroot selection table;
+- target triples, CPU/ABI flags, and build-system projection facts;
+- parsing selected sysroot metadata during `New`;
+- generated CMake toolchain content;
+- CMake, Autotools, direct compiler, binutils, linker-driver, and pkg-config
+  command patches returned by `Use`.
 
-The generated content carries the target system and processor, compiler and
-binutils paths from `Toolchain`, compiler target, sysroot, and compiler-driver
-linker selection required by built-in policy. If the Formula supplies
-`CMAKE_TOOLCHAIN_FILE`, that file owns the cross-compilation configuration and
-LLAR does not add another one.
+It does not load or build modules, prepare or download Toolchains, execute
+commands, install middleware, or access artifacts.
 
-No `CMake.Sysroot` API is added. Existing `x/cmake` calls continue to reach the
-same scoped `execbroker` path as Formula-issued commands.
+### Module Loading
 
-### 10.3 Autotools
+`internal/modules` receives the structured matrix and ordinary requirements.
+It injects the matrix into formulas and resolves the selected sysroot through
+the same MVS path as another module.
 
-For a configure invocation, `Use` supplies missing `--host` and `--build`
-arguments. It supplies missing `CC`, `CXX`, `AR`, `RANLIB`, `NM`, and `STRIP`
-environment values from `Toolchain`, and adds target and sysroot flags to the
-appropriate compile and link flag variables without discarding Formula flags.
+It does not import `crosscompile`, select a libc, inspect metadata, or treat the
+selected version as a special module class.
 
-An explicitly supplied argument or tool variable is preserved. No
-`AutoTools.Sysroot` API is added.
+### Build
 
-### 10.4 Direct Commands
+The build layer owns:
 
-For recognized generic C/C++ compiler and binutils invocations, `Use` maps the
-command to the corresponding Toolchain executable. Compiler-driver commands
-receive the target, sysroot, and linker-selection flags that are not already
-present. Archiver, ranlib, nm, and strip commands are replaced by their
-Toolchain equivalents without compiler-only flags.
+- building or restoring the selected sysroot before its consumers;
+- locating the result by the exact `module.Version` selected by `Sysroot`;
+- preparing the concrete Toolchain used for this build;
+- passing only that result's raw metadata to `crosscompile.New`;
+- adapting `Use(Command) Patch` to scoped `execbroker` middleware and restoring
+  it at the formula build boundary;
+- computing artifact build inputs;
+- passing target dependency roots to CMake, Autotools, and pkg-config.
 
-A command outside the recognized roles is unchanged. Raw `ld` rewriting is not
-part of this phase until the raw-linker contract is decided.
+Build does not select a sysroot Formula, contain target/libc mapping tables, or
+make Toolchain objects own command rewriting.
 
-### 10.5 pkg-config
+### Toolchain Providers
 
-For `pkg-config`, `Use` scopes lookup to the selected sysroot. It supplies
-`PKG_CONFIG_SYSROOT_DIR` and, when the Formula has not supplied it,
-`PKG_CONFIG_LIBDIR` containing target package-metadata directories inside the
-sysroot. This prevents a cross build from resolving host `.pc` files.
+Concrete Toolchains own tool preparation and, in Phase 2, tool dependency and
+version facts. They may satisfy different consumer-defined interfaces for
+different languages.
 
-Formula-provided values take priority. The exact default directory set is an
-open decision because Linux multiarch sysroots and Darwin SDK layouts are not
-identical.
+They do not import `crosscompile`, select target sysroots, return middleware,
+or decide CMake and Autotools projection.
 
-## 11. Formula Precedence
+### Build-System Helpers
 
-Formula precedence is evaluated on the actual command passed to `Use`:
+`x/cmake` and `x/autotools` continue to own their ordinary configure, build,
+install, and dependency-use workflows. They issue commands through
+`execbroker` and receive automatic cross settings there.
 
-| Formula configuration | Automatic behavior |
-|---|---|
-| CMake has `CMAKE_TOOLCHAIN_FILE` | Do not add or replace a toolchain file |
-| Autotools has `--host` or `--build` | Preserve each supplied argument; fill only the missing one |
-| Autotools has a tool variable such as `CC` | Preserve that executable; the Formula owns tool-specific flags for that role |
-| Compiler command already has a target or sysroot flag | Preserve it and do not append an equivalent flag |
-| `pkg-config` variable is set | Preserve that variable; fill only missing variables |
-| Command is not recognized | Return an empty patch |
+They do not select default sysroot formulas or tools and gain no new
+cross-compilation API.
 
-Precedence is local to the command. It requires no Formula capability registry
-or cross-compilation declaration.
+### Artifact And Cache
 
-## 12. Artifact Build Inputs and Cache Behavior
+The artifact module persists source, checksum, type, and generic build-input
+facts. The cache module matches expected build inputs. Neither module imports
+target policy or recognizes libc names.
 
-When `Sysroot` selects a Formula, the produced artifact records that exact
-`module.Version` as a generic build input. Sysroot identity is not encoded into
-the logical cache key and does not receive a libc-specific artifact field.
-
-Cache lookup continues to use the existing logical identity. Before reusing a
-candidate artifact, generic build-input validation compares its recorded
-sysroot version with the version selected for the current build. A changed
-sysroot therefore invalidates reuse without changing key composition. A build
-with no selected sysroot records no sysroot input.
-
-The sysroot Formula's transitive dependencies remain ordinary module
-dependencies and follow the same artifact-input rules as other dependencies.
-
-## 13. Error Handling
+## Error Handling
 
 | Condition | Behavior |
 |---|---|
-| Native target | No selected sysroot or middleware |
-| Unknown or deferred target | No selected sysroot or middleware; Formula still receives the matrix |
-| Selected sysroot cannot resolve, build, or restore | Return the ordinary module/build error |
-| Selected result has invalid C/C++ metadata | `New` returns an error; build adds the selected module identity as context |
-| Selected result has no parseable sysroot | `New` returns an error |
-| Required Toolchain fact is empty for a supported rewrite | `New` returns an error |
-| Generated CMake content cannot be prepared | `New` returns an error |
-| `Use` receives an unrecognized command | Return an empty patch |
+| Build platform equals target | Build normally with no automatic injection |
+| Target is not in the built-in table | Pass matrix to formula and do not inject |
+| Built-in cross target has no configured default sysroot | Fail before building ordinary target modules |
+| Default sysroot cannot be resolved or built | Return the ordinary module resolution/build error with target context |
+| Sysroot metadata is missing or malformed | Fail before building a consumer |
+| Required Toolchain command is missing | Fail with the command and target named |
+| LLVM lacks required target support | Fail with the Toolchain and target context |
+| Formula supplies explicit cross configuration | Preserve formula configuration |
+| Artifact build inputs differ | Treat as cache miss |
+| Artifact checksum differs | Treat as artifact corruption and fail |
 
-There is no silent fallback from one libc, SDK, or compiler tool to another.
+## Compatibility
 
-## 14. Alternatives Considered
+The design is additive for native and unsupported targets:
 
-### 14.1 Manage Tool Downloads in `crosscompile`
+- native builds retain their existing host-tool behavior;
+- unsupported matrices continue into formula evaluation;
+- formulas without cross-specific code remain unchanged for native builds;
+- existing explicit CMake toolchain files retain control.
 
-Rejected because acquisition/version policy and target command rewriting are
-independent responsibilities. It also prevents the same prepared Toolchain from
-serving other language consumers.
+The previous experimental behavior that downloaded a managed LLVM toolchain is
+not part of Phase 1 and is intentionally removed from the design.
 
-### 14.2 Make Toolchain Own `Use` or Middleware
+Artifacts without build-input records remain usable only when the expected
+build-input set is empty. This avoids silently reusing artifacts whose target
+environment cannot be verified.
 
-Rejected because a Toolchain describes prepared tools; it does not own target
-sysroot selection or build-system command policy.
+## Alternatives Considered
 
-### 14.3 Add a Universal Toolchain Struct or Component Map
+### Bundle Tools And Sysroot
 
-Rejected because fields such as CXX do not apply to every language, while a
-generic component map removes the common contract entirely. Consumer-defined
-interfaces express only facts with current callers.
+Bundling LLVM and a target sysroot into one toolchain package simplifies one
+known target but prevents independent libc/SDK updates and tool selection. It
+also does not model GCC and LLVM consistently. Phase 1 keeps them independent;
+Phase 2 will model tools as host dependencies.
 
-### 14.4 Add a Special libc Formula Class or `Deps` API
+### Special libc Formula Class
 
-Rejected because sysroots already fit ordinary Formula resolution and artifact
-handling. Returning a generic dependency collection also hides the one fact the
-caller needs: which exact sysroot was selected.
+A `_libc.gox` class or global libc index would make LLAR discover providers,
+but Phase 1 needs only one default provider per built-in target. An ordinary
+formula plus a small internal mapping is sufficient.
 
-### 14.5 Put Sysroot APIs in CMake and Autotools Helpers
+### libc Matrix Dimension
 
-Rejected because those helpers already execute through `execbroker`. Adding
-parallel APIs would duplicate policy and would miss direct commands.
+Adding libc to the target matrix would expose a selection dimension that most
+builds do not need and would require formulas to filter a larger product. Phase
+1 keeps OS/arch as the target and uses one policy default.
 
-### 14.6 Use Process-Global Sysroot Metadata
+### Always Use The Managed Sysroot
 
-Rejected because it leaks one build's context into unrelated command paths and
-cannot represent concurrent or nested build scopes cleanly.
+Using the default sysroot even when build and target platforms match could
+enforce an older compatibility baseline. This proposal explicitly does not do
+that; native builds remain native.
 
-### 14.7 Encode Sysroot Identity in the Cache Key
+### Put Sysroot Version In The Logical Cache Key
 
-Rejected because the sysroot is a build input, not part of the Formula's
-logical module identity. Generic artifact input validation handles changes
-without a cross-compilation-specific key format.
+Appending sysroot versions to cache paths prevents incorrect hits but gives
+one special dependency a separate identity mechanism. Recording generic build
+inputs in artifact variants also covers ordinary dependencies and future tool
+dependencies.
 
-## 15. Testing Strategy
+## Testing Strategy
 
-| Test | Expected result |
+| Case | Required verification |
 |---|---|
-| Native target policy | `Sysroot` reports false and build installs no middleware |
-| Each supported Linux/Darwin target | `Sysroot` returns its exact fixed `module.Version` |
-| Unknown and deferred targets | No selection or patch; matrix remains available to Formula code |
-| Sysroot metadata parsing | Joined and separated supported sysroot forms resolve to the same directory |
-| Invalid or missing sysroot metadata | `New` returns a focused error before command execution |
-| CMake configure | One generated toolchain argument with expected target/tool facts |
-| CMake with explicit toolchain file | Formula argument is unchanged and no second file is added |
-| Autotools configure | Missing host/build, tools, target, and sysroot facts are added |
-| Autotools explicit configuration | Existing values are preserved without duplicate facts |
-| Direct compiler and binutils commands | Correct Toolchain executable and role-specific flags are returned |
-| `pkg-config` | Host search paths are excluded and Formula overrides are preserved |
-| Scoped `execbroker` integration | Rewrite applies during the Formula build and is restored afterward |
-| Exact sysroot result lookup | Metadata comes from the selected `module.Version`, not another dependency with a similar path |
-| Artifact input validation | Changing selected sysroot version rejects reuse under the same logical cache key |
-| Linux cross-build integration | Produced object/library reports the requested ELF architecture and expected dynamic loader contract |
-| Darwin cross-build integration | Produced object/library reports the requested Mach-O architecture and deployment policy |
+| Native Linux and Darwin | No default sysroot dependency and no command rewrite |
+| Built-in matrix parsing | Read `os` and `arch` from structured `Matrix.Require` |
+| Unsupported matrix | Formula sees selected values; LLAR does not inject or reject |
+| Linux amd64/arm64 | Correct triple, glibc metadata, CMake, Autotools, compiler, and pkg-config settings |
+| Darwin amd64/arm64 | Correct Apple target, SDK projection, deployment target, and `ld64.lld` selection |
+| ESP32 | Xtensa target, `-mcpu=esp32`, Generic CMake mode, and newlib sysroot |
+| ESP32-C3 | RISC-V target, ISA/ABI flags, Generic CMake mode, and the selected embedded libc sysroot |
+| Formula CMake toolchain | Generated LLAR toolchain is not added |
+| Explicit formula cross settings | Explicit command arguments and environment values take precedence |
+| Host-path isolation | CMake and pkg-config cannot resolve a host-only test library |
+| Sysroot build ordering | No ordinary target module runs before its active sysroot is available |
+| Artifact input match | Matching input set restores the artifact |
+| Artifact input mismatch | Different sysroot version produces a miss, not a restore |
+| Multiple artifact variants | Two input sets remain independently retrievable |
+| Linux real build | Cross-built ELF links and runs on the target ABI without workspace paths |
+| Darwin real build | Cross-built Mach-O validates, relocates, and runs on target macOS |
+| ESP real build | C library compiles and archives without requiring a bootloader link |
 
-Go unit tests cover policy and patch construction. Integration tests use
-pre-provisioned tools and sysroots; they do not download toolchains as a side
-effect of `crosscompile` tests.
+## Open Questions
 
-## 16. Open Questions
+The architecture does not depend on these policy values, but implementation
+must not guess them:
 
-1. Which exact Formula paths and fixed versions provide the Linux amd64, Linux
-   arm64, Darwin amd64, and Darwin arm64 compatibility sysroots?
-2. Which minimum macOS deployment version is part of Darwin built-in policy?
-3. Where is generated CMake toolchain content stored, and which build scope owns
-   its cleanup?
-4. Does a later phase need a raw-linker Toolchain method, or is compiler-driver
-   linking sufficient for all supported phase-one workflows?
-5. Which target-specific directories form the default `PKG_CONFIG_LIBDIR` for
-   each supported sysroot layout?
-6. Will ESP32-C3 use newlib or picolibc when bare-metal support is implemented?
+1. What are the exact module paths and initial fixed versions for glibc, the
+   macOS SDK, and newlib?
+2. Should both ESP32 and ESP32-C3 initially use `goplus/newlib`, with picolibc
+   left only as a later alternative?
+3. What fixed macOS deployment targets should be paired with the initial SDK?
+   The inspected macOS 14.5 SDK supports x86_64 back to 10.13; arm64 requires
+   macOS 11.0 or later.
+4. Does Phase 1 guarantee C++ standard-library availability, or only C plus
+   C++ when the selected sysroot/tool installation already supplies a target
+   C++ runtime? libc alone is not a complete Linux C++ development sysroot.
+5. Where does `New` place generated CMake toolchain content, and which build
+   scope owns its cleanup?
+6. Does a later raw-linker use case require another Toolchain consumer method,
+   or is compiler-driver linking sufficient for the supported Phase 1 targets?
+
+## Summary Of Changes
+
+| Area | Change |
+|---|---|
+| Matrix | Use structured `os`/`arch`; do not parse encoded matrix strings |
+| Target policy | Add six built-in combinations and pass through all others |
+| Formula resolution | Add one fixed ordinary sysroot formula for built-in cross targets |
+| Build ordering | Prepare the selected sysroot before all consumers |
+| Tools | Consume an already prepared LLVM Toolchain through a narrow interface |
+| CMake | Generate target-specific Linux, Darwin, or Generic configuration |
+| Autotools | Inject canonical host/build tuples, tools, target flags, and sysroot |
+| pkg-config | Restrict lookup to target roots |
+| Formula API | Add no cross-specific helper API; explicit command configuration wins |
+| Modules | Compose `Sysroot`, ordinary resolution, build orchestration, Toolchain, and `Use` through narrow boundaries |
+| Command execution | Apply target settings through scoped `execbroker` middleware |
+| Artifact | Record generic build inputs and support multiple variants per logical key |
+| Future work | Manage tool dependencies and detect unhandled matrices separately |
