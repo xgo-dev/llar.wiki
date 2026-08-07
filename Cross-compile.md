@@ -17,6 +17,57 @@ This proposal defines those responsibilities and their boundaries. It does not
 make the currently implemented target set the permanent scope of cross
 compilation. Additional policies, including Darwin, can use the same design.
 
+## User Stories
+
+### Built-In Cross Target
+
+A user selects a cross target and does not provide a `libc` key.
+
+1. The command reads `os` and `arch` from `Matrix.Require`.
+2. The command calls `crosscompile.Sysroot` and adds the returned
+   `module.Version` to ordinary module resolution.
+3. The command calls `llvm.New` and passes the prepared toolchain into build.
+4. Build restores or builds the selected sysroot before its consumers.
+5. Build calls `crosscompile.New` with the encoded matrix, the prepared
+   toolchain, and the sysroot result metadata.
+6. Each formula command is passed to `CrossCompile.Use`; build applies the
+   returned patch through `execbroker`.
+7. Build calls `CrossCompile.Close` after the build.
+
+The cross-specific calls are:
+
+```go
+sysroot, ok := crosscompile.Sysroot(targetOS, targetArch)
+toolchain, err := llvm.New()
+
+rewriter, err := crosscompile.New(
+	matrixStr,
+	toolchain,
+	sysrootResult.Metadata,
+)
+defer rewriter.Close()
+
+patch := rewriter.Use(crosscompile.Command{
+	Name: command.Name,
+	Args: command.Args,
+	Env:  command.Env,
+	Dir:  command.Dir,
+})
+```
+
+### Custom libc Requirement
+
+A user provides a `libc` key in `Matrix.Require`. The command does not add the
+built-in libc returned by `crosscompile.Sysroot`. The formula receives the
+matrix and owns the custom behavior. LLAR does not interpret the key's value.
+
+### Additional Target Policy
+
+When another target policy is added, the caller still uses
+`crosscompile.Sysroot`, a prepared value satisfying `crosscompile.Toolchain`,
+and `crosscompile.New`. Target-specific facts change inside `crosscompile`;
+the `c.Toolchain` and `llvm.Toolchain` contracts do not change.
+
 ## Design Rules
 
 1. A sysroot is an ordinary formula, not a special formula class.
@@ -233,6 +284,28 @@ are rewritten to prepared tool paths.
 Absolute paths and target-prefixed custom commands are left unchanged. Target
 policies can extend compiler-driver projection without making raw linker
 execution a toolchain-provider responsibility.
+
+## Module Boundaries
+
+| Caller | Callee | Contract |
+|---|---|---|
+| Command composition | `crosscompile` | `Sysroot(targetOS, targetArch)` selects built-in sysroot policy |
+| Command composition | `llvm` | `New()` returns a prepared LLVM toolchain |
+| `llvm` | `c` | `c.New(...)` constructs the embedded C-family toolchain |
+| Build | `crosscompile` | `New(matrix, toolchain, metadata)` prepares rewriting |
+| `crosscompile` | Toolchain value | Calls only the methods in `crosscompile.Toolchain` |
+| Build command adapter | `crosscompile` | `Use(Command)` returns a `Patch` |
+| Build lifecycle | `crosscompile` | `Close()` releases prepared rewrite state |
+
+The dependency direction is:
+
+```text
+cmd/llar -> llvm -> c
+build -> crosscompile -> Toolchain interface
+```
+
+`crosscompile` does not depend on the LLVM provider. `llvm.Toolchain` satisfies
+the consumer-defined interface through its embedded `c.Toolchain`.
 
 ## Module Specification
 
