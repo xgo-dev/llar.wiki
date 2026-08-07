@@ -287,25 +287,50 @@ execution a toolchain-provider responsibility.
 
 ## Module Boundaries
 
-| Caller | Callee | Contract |
-|---|---|---|
-| Command composition | `crosscompile` | `Sysroot(targetOS, targetArch)` selects built-in sysroot policy |
-| Command composition | `llvm` | `New()` returns a prepared LLVM toolchain |
-| `llvm` | `c` | `c.New(...)` constructs the embedded C-family toolchain |
-| Build | `crosscompile` | `New(matrix, toolchain, metadata)` prepares rewriting |
-| `crosscompile` | Toolchain value | Calls only the methods in `crosscompile.Toolchain` |
-| Build command adapter | `crosscompile` | `Use(Command)` returns a `Patch` |
-| Build lifecycle | `crosscompile` | `Close()` releases prepared rewrite state |
+### `c.Toolchain`
 
-The dependency direction is:
+Owns:
 
-```text
-cmd/llar -> llvm -> c
-build -> crosscompile -> Toolchain interface
-```
+- prepared C and C++ compiler command paths;
+- prepared archiver, ranlib, nm, and strip command paths;
+- the common tool facts embedded by a concrete provider.
 
-`crosscompile` does not depend on the LLVM provider. `llvm.Toolchain` satisfies
-the consumer-defined interface through its embedded `c.Toolchain`.
+Does not own:
+
+- command discovery or tool installation;
+- target or sysroot selection;
+- target flags, build-system configuration, or command rewriting.
+
+### `llvm.Toolchain`
+
+Owns:
+
+- preparation of the LLVM commands required by the C toolchain contract;
+- composition of those commands into an embedded `c.Toolchain`.
+
+Does not own:
+
+- target or sysroot selection;
+- CMake, Autotools, pkg-config, or compiler flag policy;
+- command rewriting or middleware.
+
+### `crosscompile`
+
+Owns:
+
+- built-in target and default sysroot policy lookup;
+- target triples and target-specific projection facts;
+- parsing sysroot metadata used by target projection;
+- generated CMake toolchain content;
+- CMake, Autotools, pkg-config, compiler, and binutils command patches;
+- cleanup of resources prepared by `New`.
+
+Does not own:
+
+- preparation or installation of a concrete compiler toolchain;
+- module loading, MVS, sysroot builds, or cache restore;
+- command execution or middleware installation;
+- formula dependency discovery.
 
 ## Module Specification
 
