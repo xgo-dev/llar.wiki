@@ -41,8 +41,9 @@ target.require["os"]
 target.require["arch"]
 ```
 
-The structured matrix is used by the command when it selects built-in policy.
-Build receives the existing encoded matrix through `build.Options.MatrixStr`.
+The command passes the structured matrix to build through
+`build.Options.Matrix`. Build derives the existing variant string with
+`Matrix.Combinations()[0]` wherever that representation is required.
 
 Automatic behavior is selected as follows:
 
@@ -119,7 +120,7 @@ After the sysroot result is available, build prepares one `CrossCompile` value
 from:
 
 ```text
-encoded target matrix
+selected `formula.Matrix`
 + prepared Toolchain
 + resolved sysroot metadata
 ```
@@ -383,7 +384,7 @@ type CrossCompile struct {
 func Sysroot(targetOS, targetArch string) (module.Version, bool)
 
 func New(
-	matrix string,
+	matrix formula.Matrix,
 	toolchain Toolchain,
 	sysrootMetadata string,
 ) (*CrossCompile, error)
@@ -423,7 +424,7 @@ cross-compilation setup in the formula.
    `build.NewBuilder`.
 4. It calls `Builder.Build` with the resolved modules.
 5. Build restores or builds the selected sysroot.
-6. Build calls `crosscompile.New` with the encoded matrix, toolchain, and
+6. Build calls `crosscompile.New` with the selected matrix, toolchain, and
    sysroot metadata.
 7. Build calls `CrossCompile.Use` for formula commands and applies each
    returned patch through `execbroker`.
