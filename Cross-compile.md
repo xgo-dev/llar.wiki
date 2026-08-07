@@ -15,8 +15,7 @@ and applies that rewriting through `execbroker`.
 
 This proposal defines those responsibilities and their boundaries. It does not
 make the currently implemented target set the permanent scope of cross
-compilation. Additional policies, including Darwin, can use the same design
-without moving target knowledge into modules, artifacts, or toolchains.
+compilation. Additional policies, including Darwin, can use the same design.
 
 ## Design Rules
 
@@ -30,7 +29,6 @@ without moving target knowledge into modules, artifacts, or toolchains.
 5. Build owns build order and scoped command middleware.
 6. `crosscompile` owns target projection and command rewriting, not execution
    or module loading.
-7. Cross compilation does not change the artifact API or logical cache key.
 
 ## Target Matrix
 
@@ -45,9 +43,7 @@ target.require["arch"]
 ```
 
 The command layer reads the structured matrix when it selects default policy.
-Build continues to receive the existing encoded matrix through
-`build.Options.MatrixStr`; this proposal does not add another structured
-matrix field to `build.Options`.
+Build receives the encoded matrix through `build.Options.MatrixStr`.
 
 A target equal to the build host is a native build and receives no automatic
 cross policy. A target without a built-in policy is passed to the formula
@@ -90,15 +86,8 @@ request parsing classify it with `os` and `arch`, not as an arbitrary
 
 ### Policy Lookup
 
-The default sysroot lookup is a policy function:
-
-```go
-func Sysroot(targetOS, targetArch string) (module.Version, bool)
-```
-
-It returns the fixed formula selected by a built-in target policy. It performs
-no module loading, network access, artifact lookup, build work, metadata
-parsing, or tool preparation. A default policy never requests `latest`.
+The default sysroot lookup returns the fixed formula selected by a built-in
+target policy. A default policy never requests `latest`.
 
 For an applicable cross target without a `libc` key, `cmd/llar` obtains the
 default before `modules.Load` and adds it as an ordinary caller requirement.
@@ -128,53 +117,12 @@ The path comes from metadata. Consumers must not assume that the formula
 output root is itself the sysroot. `x/metadata/cc` owns parsing raw C/C++
 metadata and exposes the sysroot path to the cross-compilation layer.
 
-### Build Order And Visibility
+### Build Order
 
 The selected built-in sysroot is a build-only platform prerequisite. Build
 must restore or build it before enabling target rewriting for modules that use
 it. A local cache hit, remote restore, and source build all return the same
 build result contract.
-
-The sysroot is not an ordinary consumer dependency merely because LLAR used it
-while building. It must not be exposed through formula `Proj.Deps`, install
-dependency output, or client artifact dependency messages.
-
-## Toolchain Contract
-
-### Providers
-
-Toolchain providers live under `internal/build/toolchain`:
-
-```text
-internal/build/toolchain/c.Toolchain
-internal/build/toolchain/llvm.Toolchain
-```
-
-`c.Toolchain` contains prepared C-family command paths.
-`llvm.Toolchain` embeds `c.Toolchain`. `llvm.New` resolves the prepared LLVM
-commands from the build host's `PATH`.
-
-The command composition layer calls `llvm.New` and passes the result to build.
-Build must not create an LLVM toolchain or search `PATH` itself.
-
-The cross-compilation consumer defines the narrow interface it needs:
-
-```go
-type Toolchain interface {
-    CC() string
-    CXX() string
-    Archiver() string
-    Ranlib() string
-    NM() string
-    Strip() string
-}
-```
-
-The toolchain does not select a target or sysroot, return middleware, or own
-CMake, Autotools, linker, or pkg-config policy.
-
-Tool download, installation, update, and version management are separate from
-this proposal.
 
 ## Cross-Command Rewriting
 
@@ -189,39 +137,14 @@ selected target
 ```
 
 It owns target triples and target-specific projection facts, generated CMake
-toolchain content, and command rewriting. It does not execute commands, install
-middleware, load modules, build sysroots, prepare compiler tools, or access
-artifacts.
+toolchain content, and command rewriting.
 
 Build owns the lifecycle. Once the sysroot result is available, build creates
 one rewriter, adapts it to scoped `execbroker.Middleware`, and closes generated
 temporary resources after the build.
 
-`Build` remains the only build entry point. Cross compilation does not add a
-`BuildCross` method.
-
-The neutral command contract is:
-
-```go
-type Command struct {
-    Name string
-    Args []string
-    Env  []string
-    Dir  string
-}
-
-type Patch struct {
-    Name       string
-    PrependArg []string
-    AppendArg  []string
-    Env        []string
-}
-
-func (c *CrossCompile) Use(cmd Command) Patch
-```
-
-`Env` remains `[]string`, matching `execbroker`. No environment map or
-field-level environment patch abstraction is introduced.
+The command contract is specified below; `Env` remains `[]string`, matching
+`execbroker`.
 
 ### Formula Precedence
 
@@ -267,8 +190,6 @@ prefixes and reads `CMAKE_FIND_ROOT_PATH` from the current environment when it
 constructs the configure command. Cross compilation must not retain a stale
 copy of that environment-derived value.
 
-No cross-specific API is added to `x/cmake`.
-
 ### Autotools
 
 For a generic `configure` command, LLAR supplies missing tool environment
@@ -289,16 +210,9 @@ formula values.
 
 Autotools conventions cannot force a project to honor these variables. The
 cross-compilation layer supplies the conventional interface and preserves
-explicit formula behavior. It does not add speculative `config.guess` or
-`--build` handling.
-
-No cross-specific API is added to `x/autotools`.
+explicit formula behavior.
 
 ### pkg-config
-
-`x/pkgconfig` remains the generic formula-facing pkg-config integration.
-`Autotools.Use` uses it because Autotools dependency discovery commonly relies
-on pkg-config.
 
 For a cross build, command rewriting supplies missing target isolation:
 
@@ -320,79 +234,106 @@ Absolute paths and target-prefixed custom commands are left unchanged. Target
 policies can extend compiler-driver projection without making raw linker
 execution a toolchain-provider responsibility.
 
-## Module Boundaries
+## Module Specification
 
-```text
-cmd/llar/internal
-        |
-        | read Matrix.Require os/arch/libc
-        | select and add the built-in default sysroot requirement
-        | prepare a concrete Toolchain
-        v
-internal/modules
-        |
-        | ordinary formula loading and MVS
-        v
-internal/build
-        |
-        | build/restore the selected sysroot first
-        | own scoped middleware lifecycle
-        v
-internal/build/crosscompile
-        |
-        | Use(Command) -> Patch
-        v
-internal/execbroker
+### `internal/build/toolchain/c`
+
+```go
+package c
+
+type Toolchain struct {
+	// unexported fields
+}
+
+func New(
+	cc string,
+	cxx string,
+	archiver string,
+	ranlib string,
+	nm string,
+	strip string,
+) Toolchain
+
+func (t Toolchain) CC() string
+func (t Toolchain) CXX() string
+func (t Toolchain) Archiver() string
+func (t Toolchain) Ranlib() string
+func (t Toolchain) NM() string
+func (t Toolchain) Strip() string
 ```
 
-### `cmd/llar`
+`c.Toolchain` is the base C-family toolchain contract. It contains prepared
+tool facts and no target or sysroot policy.
 
-Owns target detection, the `libc` key-presence rule, default sysroot selection,
-caller requirement composition, and concrete toolchain preparation.
+### `internal/build/toolchain/llvm`
 
-### `internal/modules`
+```go
+package llvm
 
-Owns generic formula loading and MVS. It receives caller requirements and the
-selected matrix but imports no cross-compilation policy and recognizes no libc
-or sysroot type.
+type Toolchain struct {
+	c.Toolchain
+}
 
-### `internal/build`
+func New() (*Toolchain, error)
+```
 
-Owns build ordering, cache restore/build behavior, build results, scoped
-middleware, and rewriter cleanup. It consumes a prepared toolchain and does
-not call a concrete provider such as `llvm.New`.
+`llvm.Toolchain` embeds `c.Toolchain`. `New` prepares the LLVM implementation
+of the base contract; it does not select a target or sysroot.
 
 ### `internal/build/crosscompile`
 
-Owns target policy facts and pure command-rewrite preparation. It does not own
-toolchain providers, module resolution, build orchestration, or artifacts.
+```go
+package crosscompile
 
-### Build-System Helpers
+type Toolchain interface {
+	CC() string
+	CXX() string
+	Archiver() string
+	Ranlib() string
+	NM() string
+	Strip() string
+}
 
-`x/cmake`, `x/autotools`, and `x/pkgconfig` keep their existing dependency and
-command responsibilities. Cross policy reaches their commands through
-`execbroker`; the helpers do not select sysroots or compiler distributions.
+type Command struct {
+	Name string
+	Args []string
+	Env  []string
+	Dir  string
+}
 
-## Artifacts And Cache
+type Patch struct {
+	Name       string
+	PrependArg []string
+	AppendArg  []string
+	Env        []string
+}
 
-The logical cache and artifact identity remains:
+type CrossCompile struct {
+	// unexported fields
+}
 
-```text
-module + version + matrix
+func Sysroot(targetOS, targetArch string) (module.Version, bool)
+
+func New(
+	matrix string,
+	toolchain Toolchain,
+	sysrootMetadata string,
+) (*CrossCompile, error)
+
+func (c *CrossCompile) Use(cmd Command) Patch
+func (c *CrossCompile) Close() error
 ```
 
-This proposal adds no artifact build-input field, artifact requirements,
-sysroot-specific cache dimension, variant store, or new artifact metadata
-schema.
+The dependency direction is defined by the consumer interface:
 
-Existing binary dependency metadata in `.llar/metadata.json` remains
-unchanged. Ordinary dependencies can come from a source build, local cache, or
-remote restore before a consumer runs. A built-in default is fixed by target
-policy. Custom libc behavior uses the `libc` matrix key, so its selected matrix
-already participates in the existing artifact identity.
+```go
+var _ crosscompile.Toolchain = c.Toolchain{}
+var _ crosscompile.Toolchain = (*llvm.Toolchain)(nil)
+```
 
-The sysroot artifact is needed by the build service to prepare the target
-environment. It is not returned to clients as an ordinary install dependency.
+`crosscompile` depends on tool facts, not on the LLVM provider. `Sysroot` is a
+target-policy lookup. `New` combines the selected target, a compatible
+toolchain, and sysroot metadata into `Use(Command) Patch` rewriting.
 
 ## Error Handling
 
@@ -405,16 +346,6 @@ environment. It is not returned to clients as an ordinary install dependency.
 | Sysroot metadata is missing or malformed | Fail before building a consumer |
 | Prepared tool command is missing | Fail while the command layer prepares the toolchain |
 | Formula supplies an explicit setting | Preserve the formula setting |
-| Artifact checksum differs | Preserve existing artifact corruption behavior |
-
-## Compatibility
-
-Native and unsupported targets retain existing behavior. Existing explicit
-CMake toolchain files and command configuration remain authoritative. Artifact
-and cache contracts do not change.
-
-Adding another target policy does not require changes to module loading,
-artifact storage, toolchain ownership, or formula APIs.
 
 ## Deferred Policy
 
@@ -425,15 +356,6 @@ validation rules must be based on an approved policy rather than guessed here.
 
 The same rule applies to any additional target family: adding policy data is
 separate from changing the architecture described by this proposal.
-
-## Out Of Scope
-
-- Downloading, installing, updating, or selecting compiler distributions.
-- Modeling compiler tools as host module dependencies.
-- Interpreting or normalizing custom `libc` values and providers.
-- Implementing matrix-use tracking.
-- Packaging a target libc or SDK for runtime deployment.
-- Adding artifact variants or dependency-sensitive cache keys.
 
 ## Testing Strategy
 
@@ -450,8 +372,7 @@ separate from changing the architecture described by this proposal.
 | Autotools configure | Missing tools, `--host`, and target flags are supplied |
 | pkg-config | Target sysroot isolation is applied and explicit env is preserved |
 | Direct compiler/binutils | Generic names are rewritten; explicit paths are preserved |
-| Artifact output | Sysroot is not exposed as an ordinary client dependency |
-| Additional target policy | Uses the same module, build, toolchain, and artifact boundaries |
+| Additional target policy | Uses the same toolchain and crosscompile contracts |
 
 ## Summary Of Changes
 
@@ -459,11 +380,10 @@ separate from changing the architecture described by this proposal.
 |---|---|
 | Matrix | Existing `os`/`arch`, plus reserved `libc` key-presence convention |
 | Sysroot | Fixed policy lookup returning an ordinary `module.Version` |
-| Modules | Generic caller requirements and MVS only |
-| Toolchain | Prepared in the command layer and consumed by build |
-| Build | Single entry point; owns ordering and middleware lifecycle |
+| C toolchain | Add the base prepared command contract |
+| LLVM toolchain | Embed the C toolchain and prepare LLVM commands |
+| Crosscompile | Add target policy and `Use(Command) Patch` rewriting |
 | CMake | Generated target-specific toolchain file |
 | Autotools | Conventional environment, `--host`, and target flags |
 | pkg-config | Separate generic helper plus cross sysroot isolation |
-| Artifacts | No API, metadata, or logical-key changes |
 | Targets | Policy grows independently; undecided values are not guessed |
