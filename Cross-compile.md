@@ -403,55 +403,98 @@ LLVM provider.
 
 ## User Stories
 
-### Build With Built-In Target Policy
+### 1. Build With Built-In Target Policy
 
-A user selects a cross target without a `libc` key.
+A user selects a target through the existing CLI matrix flags:
+
+```text
+llar make madler/zlib@v1.3.1 --os linux --arch arm64
+```
+
+The CLI places `os=linux` and `arch=arm64` in `Matrix.Require`. On a build host
+other than Linux ARM64, the target has built-in policy and no `libc` key, so
+the command uses the default sysroot and toolchain without requiring
+cross-compilation setup in the formula.
 
 1. `cmd/llar` reads `os` and `arch` from `Matrix.Require`.
 2. It calls `crosscompile.Sysroot` and adds the returned `module.Version` to
    ordinary module resolution.
-3. It calls `llvm.New` and passes the resulting toolchain to build.
-4. Build restores or builds the selected sysroot.
-5. Build calls `crosscompile.New` with the encoded matrix, toolchain, and
+3. It calls `llvm.New` and passes the resulting toolchain to
+   `build.NewBuilder`.
+4. It calls `Builder.Build` with the resolved modules.
+5. Build restores or builds the selected sysroot.
+6. Build calls `crosscompile.New` with the encoded matrix, toolchain, and
    sysroot metadata.
-6. Build calls `CrossCompile.Use` for formula commands and applies each
+7. Build calls `CrossCompile.Use` for formula commands and applies each
    returned patch through `execbroker`.
 
-```go
-sysroot, ok := crosscompile.Sysroot(targetOS, targetArch)
-toolchain, err := llvm.New()
+The cross-compilation-specific call flow is:
 
-rewriter, err := crosscompile.New(
-	matrixStr,
-	toolchain,
-	sysrootResult.Metadata,
-)
-
-patch := rewriter.Use(crosscompile.Command{
-	Name: command.Name,
-	Args: command.Args,
-	Env:  command.Env,
-	Dir:  command.Dir,
-})
+```text
+crosscompile.Sysroot
+        -> modules.Load
+        -> llvm.New
+        -> build.NewBuilder
+        -> Builder.Build
+        -> crosscompile.New
+        -> CrossCompile.Use
+        -> execbroker
 ```
 
-### Build With Custom libc Behavior
+### 2. Build With Formula-Selected libc
 
-A user supplies a `libc` key in `Matrix.Require`. `cmd/llar` does not add the
-built-in default libc. The formula receives the matrix and implements the
-custom behavior. LLAR does not interpret the `libc` value.
+A formula supports a libc selection through a required matrix key. The user
+selects it with the explicit matrix syntax:
 
-### Preserve Formula Configuration
+```text
+llar make <module>@<version> --os linux --arch arm64 \
+  --require libc=glibc-2.13
+```
 
-A formula supplies an explicit CMake toolchain, compiler path, target flag,
-sysroot flag, Autotools variable, or pkg-config environment value. The command
-rewriter detects that setting and leaves it authoritative while filling only
-missing target defaults.
+The CLI places `libc=glibc-2.13` in `Matrix.Require`. `cmd/llar` checks only
+that the key exists and does not add the built-in libc. `modules.Load` passes
+the selected matrix to the formula, which owns the libc dependency selection.
+The value is otherwise opaque to LLAR.
 
-### Add Another Target Policy
+After module resolution, `cmd/llar` prepares the same `llvm.Toolchain`, passes
+it to `build.NewBuilder`, and calls `Builder.Build`. Build uses the sysroot
+metadata selected by the formula when it calls `crosscompile.New`; no separate
+cross-compilation path is added for a custom libc.
 
-A new target policy defines its sysroot formula, compiler target, and
-build-system projection in `crosscompile`. Callers continue to use
-`crosscompile.Sysroot`, a value satisfying `crosscompile.Toolchain`,
-`crosscompile.New`, and `CrossCompile.Use`. The C and LLVM toolchain contracts
-do not change.
+### 3. Preserve Formula Configuration
+
+A formula already configures one or more target facts explicitly. For example,
+it may supply a CMake toolchain file, compiler path, target or sysroot flag,
+Autotools variable, or pkg-config environment value.
+
+The user invokes the formula with the same target flags:
+
+```text
+llar make <module>@<version> --os linux --arch arm64
+```
+
+Build still calls `CrossCompile.Use` for each command. The returned patch keeps
+the formula's explicit values and supplies only missing target defaults. The
+formula does not need to disable cross compilation in order to override one
+setting.
+
+### 4. Add Another Target Policy
+
+A maintainer adds a target policy by defining its sysroot formula, compiler
+target, and build-system projection in `crosscompile`. The CLI continues to
+express the target through matrix flags, and the command and build layers keep
+the same call flow:
+
+```text
+crosscompile.Sysroot
+        -> modules.Load
+        -> llvm.New
+        -> build.NewBuilder
+        -> Builder.Build
+        -> crosscompile.New
+        -> CrossCompile.Use
+```
+
+The new policy does not add target-specific methods to `c.Toolchain` or
+`llvm.Toolchain`. Undecided policy values, including Darwin SDK and deployment
+selection, remain outside this user story.
