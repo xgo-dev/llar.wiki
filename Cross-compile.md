@@ -15,9 +15,9 @@ type Target interface {
 }
 ```
 
-The C implementation lives in `internal/build/c/target`. It combines target
-facts, a prepared C toolchain, and an optional sysroot. There is no generic
-target package or language registry. Other languages can provide their own
+The C implementation lives in `internal/build/c`. It combines target facts, a
+prepared C toolchain, and an optional sysroot. There is no generic target
+package or language registry. Other languages can provide their own
 `build.Target` implementation when one is needed without adding their rules to
 the C target.
 
@@ -32,12 +32,11 @@ Both phases call the existing `Builder.Build` implementation. The target
 objects differ, but module loading, cache restoration, source builds, locking,
 and formula execution are not duplicated.
 
-The C toolchain layout is language-first:
+The C layout is language-first:
 
 ```text
-internal/build/c/toolchain
-internal/build/c/toolchain/llvm
-internal/build/c/target
+internal/build/c
+internal/build/c/llvm
 ```
 
 `llvm.Toolchain` embeds the common C toolchain. `build` does not know about C,
@@ -56,8 +55,9 @@ target.require["os"]
 target.require["arch"]
 ```
 
-The structured matrix is used while selecting built-in policy. The existing
-encoded matrix remains the cache and formula input.
+The structured matrix is used while selecting built-in policy. The selected
+architecture and OS form `targetMatrix` for C target preparation. The existing
+encoded full matrix remains the cache and formula input.
 
 | Condition | Behavior |
 |---|---|
@@ -65,10 +65,10 @@ encoded matrix remains the cache and formula input.
 | Target has no built-in policy | Pass the matrix to the formula unchanged |
 | Supported cross C target | Prepare a C target from the selected matrix and LLVM toolchain |
 
-Target-specific policy is implemented by `c/target`, not by the toolchain,
-module loader, or generic build package. Additional policies, including Darwin,
-use the same `build.Target` contract. Policy values that have not been decided
-are not defined by this proposal.
+Target-specific policy is implemented by `c`, not by the module loader or
+generic build package. Additional policies, including Darwin, use the same
+`build.Target` contract. Policy values that have not been decided are not
+defined by this proposal.
 
 ### `libc` Matrix Convention
 
@@ -98,7 +98,7 @@ request parsing classify it with `os` and `arch`.
 
 ### Default Sysroot Resolution
 
-`c/target` maps a supported target to an exact sysroot `module.Version`. The
+`c.Sysroot` maps a supported target to an exact sysroot `module.Version`. The
 version is fixed compatibility policy and is never resolved through `latest`.
 
 For a supported cross C target without a `libc` key, the composition root adds
@@ -117,7 +117,7 @@ onBuild ctx => {
 ```
 
 `x/metadata/cc` parses the formula result and returns the sysroot directory.
-`target.Config.Sysroot` receives that directory, not raw formula metadata.
+`c.Config.Sysroot` receives that directory, not raw formula metadata.
 The exact sysroot version remains part of the ordinary resolved module graph.
 
 Adding the sysroot to `Options.Roots` is the only dependency injection. LLAR
@@ -134,8 +134,8 @@ llvmToolchain, err := llvm.New()
 It then creates a bootstrap C target without a sysroot:
 
 ```go
-bootstrapTarget, err := target.New(target.Config{
-	Matrix:    matrixStr,
+bootstrapTarget, err := c.NewTarget(c.Config{
+	Matrix:    targetMatrix,
 	Toolchain: llvmToolchain.Toolchain,
 })
 ```
@@ -149,8 +149,8 @@ After the result metadata is parsed, the command creates a second, complete C
 target:
 
 ```go
-configuredTarget, err := target.New(target.Config{
-	Matrix:    matrixStr,
+configuredTarget, err := c.NewTarget(c.Config{
+	Matrix:    targetMatrix,
 	Toolchain: llvmToolchain.Toolchain,
 	Sysroot:   sysrootDir,
 })
@@ -199,7 +199,7 @@ Absolute command paths and target-prefixed custom commands are not rewritten.
 
 ### CMake
 
-For a CMake configure command without an explicit toolchain file, `c/target`
+For a CMake configure command without an explicit toolchain file, `c`
 passes a generated file through `CMAKE_TOOLCHAIN_FILE`.
 
 Every C target file contains the target system, processor, compiler, binutils,
@@ -218,7 +218,7 @@ set(CMAKE_C_COMPILER_TARGET <target-triple>)
 set(CMAKE_CXX_COMPILER_TARGET <target-triple>)
 ```
 
-When `target.Config.Sysroot` is non-empty, the generated file also carries the
+When `c.Config.Sysroot` is non-empty, the generated file also carries the
 platform-specific sysroot and target-root lookup policy. A bootstrap target
 does not emit sysroot-dependent CMake values.
 
@@ -288,7 +288,7 @@ strip llvm-strip
 | Required LLVM command is unavailable | `llvm.New` returns an error |
 | Default sysroot cannot be resolved, restored, or built | Return the ordinary module or build error |
 | Sysroot result has missing or malformed metadata | Fail before creating the configured target |
-| C target configuration is invalid | `target.New` returns an error before the corresponding build |
+| C target configuration is invalid | `c.NewTarget` returns an error before the corresponding build |
 
 ## Module Specification
 
@@ -341,66 +341,13 @@ type Options struct {
 There is no generic `target` package, target registry, or language dispatch in
 build. The consumer-owned `Target` interface is the complete convention.
 
-### `internal/build/c/toolchain`
-
-#### Boundary
-
-Owns prepared C and C++ compiler, archiver, ranlib, nm, and strip command paths.
-It does not discover commands, select a target, manage a sysroot, or rewrite
-commands.
-
-#### API
-
-```go
-package toolchain
-
-type Toolchain struct {
-	// internal state
-}
-
-func New(
-	cc string,
-	cxx string,
-	archiver string,
-	ranlib string,
-	nm string,
-	strip string,
-) Toolchain
-
-func (t Toolchain) CC() string
-func (t Toolchain) CXX() string
-func (t Toolchain) Archiver() string
-func (t Toolchain) Ranlib() string
-func (t Toolchain) NM() string
-func (t Toolchain) Strip() string
-```
-
-### `internal/build/c/toolchain/llvm`
-
-#### Boundary
-
-Owns discovery and preparation of LLVM commands required by the C toolchain.
-It embeds the common C toolchain and does not own target selection, sysroot
-policy, build-system configuration, or command rewriting.
-
-#### API
-
-```go
-package llvm
-
-type Toolchain struct {
-	toolchain.Toolchain
-}
-
-func New() (*Toolchain, error)
-```
-
-### `internal/build/c/target`
+### `internal/build/c`
 
 #### Boundary
 
 Owns:
 
+- prepared C and C++ compiler, archiver, ranlib, nm, and strip command paths;
 - supported C target facts, including compiler triples and processors;
 - fixed default C sysroot formula policy;
 - CMake, Autotools, pkg-config, compiler, and binutils target projection;
@@ -418,11 +365,31 @@ Does not own:
 #### API
 
 ```go
-package target
+package c
+
+type Toolchain struct {
+	// internal state
+}
+
+func NewToolchain(
+	cc string,
+	cxx string,
+	archiver string,
+	ranlib string,
+	nm string,
+	strip string,
+) Toolchain
+
+func (t Toolchain) CC() string
+func (t Toolchain) CXX() string
+func (t Toolchain) Archiver() string
+func (t Toolchain) Ranlib() string
+func (t Toolchain) NM() string
+func (t Toolchain) Strip() string
 
 type Config struct {
 	Matrix    string
-	Toolchain toolchain.Toolchain
+	Toolchain Toolchain
 	Sysroot   string
 }
 
@@ -431,15 +398,36 @@ type Target struct {
 }
 
 func Sysroot(targetOS, targetArch string) (module.Version, bool)
-func New(config Config) (*Target, error)
+func NewTarget(config Config) (*Target, error)
 func (t *Target) Use(cmd build.Command) build.Patch
 func (t *Target) Close() error
 ```
 
 `Sysroot` is a pure C target policy lookup. It performs no module loading,
-network access, cache access, or build work. `New` derives one immutable target
-configuration from its input. An empty `Config.Sysroot` creates the bootstrap
-configuration; a non-empty value creates the configuration used for consumers.
+network access, cache access, or build work. `NewTarget` derives one immutable
+target configuration from its input. An empty `Config.Sysroot` creates the
+bootstrap configuration; a non-empty value creates the configuration used for
+consumers.
+
+### `internal/build/c/llvm`
+
+#### Boundary
+
+Owns discovery and preparation of LLVM commands required by the C toolchain.
+It embeds the common C toolchain and does not own target selection, sysroot
+policy, build-system configuration, or command rewriting.
+
+#### API
+
+```go
+package llvm
+
+type Toolchain struct {
+	c.Toolchain
+}
+
+func New() (*Toolchain, error)
+```
 
 ## User Stories
 
@@ -455,13 +443,13 @@ On a build host other than Linux ARM64, and without a `libc` key, LLAR performs
 the following workflow:
 
 1. read `os` and `arch` from `Matrix.Require`;
-2. call `target.Sysroot` and add the exact result to `modules.Load.Options.Roots`;
+2. call `c.Sysroot` and add the exact result to `modules.Load.Options.Roots`;
 3. resolve the main module graph through ordinary MVS;
 4. prepare `llvm.Toolchain`;
-5. create a bootstrap C target with `target.New`;
+5. create a bootstrap C target with `c.NewTarget`;
 6. call `Builder.Build` for the selected sysroot using the bootstrap target;
 7. parse the result metadata into a sysroot directory;
-8. create a configured C target with another call to `target.New`;
+8. create a configured C target with another call to `c.NewTarget`;
 9. call `Builder.Build` for the full graph using the configured target.
 
 The formula does not contain cross-compilation setup. Both builds use the same
@@ -514,7 +502,7 @@ does not guess a toolchain, sysroot formula, or target command policy.
 
 A maintainer adding target behavior for another language implements
 `build.Target.Use` in that language's own module. The implementation does not
-modify `c/target`, and build does not gain a language switch or registry.
+modify `c`, and build does not gain a language switch or registry.
 
 Language-specific preparation requirements are not added to the `build.Target`
 interface. The interface remains the command-target contract consumed by
