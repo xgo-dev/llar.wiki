@@ -2,38 +2,53 @@
 
 ## Summary
 
-LLAR will derive cross-compilation behavior from the selected matrix and apply
-one consistent target configuration to CMake, Autotools, pkg-config, compiler,
-and binutils commands issued by a formula.
+LLAR will derive target behavior from the selected matrix and apply a prepared
+target configuration to commands issued by a formula. Formula authors continue
+to use CMake, Autotools, pkg-config, compilers, and binutils normally; they do
+not add a separate cross-compilation API to their formulas.
 
-Cross compilation composes three independent inputs:
+Build consumes one language-neutral contract:
 
-- target information from the matrix;
-- a prepared compiler toolchain available on the build host;
-- an ordinary formula whose output is a target sysroot.
+```go
+type Target interface {
+	Use(Command) Patch
+}
+```
 
-`cmd/llar` is the composition root. It selects built-in target policy, adds the
-default sysroot to ordinary module resolution when applicable, prepares a
-concrete toolchain, and passes the resolved modules and toolchain to build.
-Build restores or builds the sysroot before its consumers and applies scoped
-command rewriting through `execbroker`.
+The C implementation lives in `internal/build/c/target`. It combines target
+facts, a prepared C toolchain, and an optional sysroot. There is no generic
+target package or language registry. Other languages can provide their own
+`build.Target` implementation when one is needed without adding their rules to
+the C target.
 
-Target policy, compiler preparation, and module resolution remain independent:
+A built-in C sysroot is an ordinary formula. Preparing it requires two builds:
 
-- `crosscompile` owns target and sysroot projection;
-- `llvm.Toolchain` prepares LLVM commands;
-- `c.Toolchain` contains the common C-family tool facts;
-- `modules.Load` continues to perform ordinary formula loading and MVS.
+1. build or restore the sysroot with a C target that has the target toolchain
+   but no sysroot;
+2. create another C target with the resulting sysroot and build the requested
+   module graph.
 
-The proposal is not limited to the currently implemented target policies.
-Additional policies, including Darwin, use the same module contracts. Policy
-values that have not been decided are not defined here.
+Both phases call the existing `Builder.Build` implementation. The target
+objects differ, but module loading, cache restoration, source builds, locking,
+and formula execution are not duplicated.
+
+The C toolchain layout is language-first:
+
+```text
+internal/build/c/toolchain
+internal/build/c/toolchain/llvm
+internal/build/c/target
+```
+
+`llvm.Toolchain` embeds the common C toolchain. `build` does not know about C,
+LLVM, libc, sysroots, CMake, or Autotools, and command middleware remains an
+internal build implementation detail.
 
 ## Implementation
 
 ### Target Selection
 
-The command reads target OS and architecture from the existing
+The command reads the target OS and architecture from the existing
 `formula.Matrix.Require`:
 
 ```go
@@ -41,20 +56,19 @@ target.require["os"]
 target.require["arch"]
 ```
 
-The structured matrix is used by the command when it selects built-in policy.
-Build receives the existing encoded matrix through `build.Options.MatrixStr`.
-
-Automatic behavior is selected as follows:
+The structured matrix is used while selecting built-in policy. The existing
+encoded matrix remains the cache and formula input.
 
 | Condition | Behavior |
 |---|---|
-| Target equals the build host | Native build; do not apply automatic cross policy |
+| Target equals the build host | Native build; do not create an automatic target |
 | Target has no built-in policy | Pass the matrix to the formula unchanged |
-| Target has built-in policy | Resolve its default sysroot and prepare its target configuration |
+| Supported cross C target | Prepare a C target from the selected matrix and LLVM toolchain |
 
-Built-in policy maps a target OS and architecture to target facts such as a
-compiler triple, processor, sysroot formula, and build-system projection. The
-mapping is owned by `crosscompile`, not by the toolchain or module loader.
+Target-specific policy is implemented by `c/target`, not by the toolchain,
+module loader, or generic build package. Additional policies, including Darwin,
+use the same `build.Target` contract. Policy values that have not been decided
+are not defined by this proposal.
 
 ### `libc` Matrix Convention
 
@@ -65,34 +79,35 @@ convention:
 target.require["libc"]
 ```
 
-LLAR checks only whether the key exists. It does not normalize, parse,
-validate, or assign global meaning to the value.
+LLAR checks only whether the key exists. It does not normalize, parse, or
+validate the value.
 
 | Condition | Default libc injection |
 |---|---|
 | Native target | Do not inject |
-| Target without a built-in libc policy | Do not inject |
-| Cross target with a `libc` key | Do not inject |
-| Cross target without a `libc` key and with built-in policy | Inject the fixed default libc |
+| Target without built-in C sysroot policy | Do not inject |
+| Supported cross C target with a `libc` key | Do not inject |
+| Supported cross C target without a `libc` key | Inject the fixed default libc |
 
-When the key exists, custom libc behavior belongs to the formula and the
-built-in default is not added.
+When the key exists, the formula owns libc selection and explicit sysroot
+configuration. LLAR can still supply target and toolchain defaults, but it does
+not select or inject a default sysroot.
 
 The key is a target requirement, not a package option. Command and service
 request parsing classify it with `os` and `arch`.
 
-### Sysroot Resolution
+### Default Sysroot Resolution
 
-A built-in sysroot is selected by policy as an exact `module.Version`. The
-default is fixed and is never resolved through `latest`.
+`c/target` maps a supported target to an exact sysroot `module.Version`. The
+version is fixed compatibility policy and is never resolved through `latest`.
 
-For an applicable cross target without a `libc` key, `cmd/llar` selects the
-sysroot before `modules.Load` and adds it as an ordinary caller requirement.
-It therefore participates in normal MVS without teaching `internal/modules`
-about libc or sysroots.
+For a supported cross C target without a `libc` key, the composition root adds
+the returned version to `modules.Load` through `Options.Roots`. The sysroot
+therefore participates in ordinary MVS without teaching `internal/modules`
+about libc, C targets, or sysroots.
 
-The sysroot formula is an ordinary formula. It installs target development
-files and publishes C/C++ metadata containing a parseable sysroot flag:
+The sysroot formula installs target development files and publishes C/C++
+metadata containing a parseable sysroot flag:
 
 ```go
 onBuild ctx => {
@@ -101,36 +116,75 @@ onBuild ctx => {
 }
 ```
 
-The sysroot path is read from metadata. The path may point below the formula
-output root, so consumers do not infer it from the output directory.
-`x/metadata/cc` owns parsing this metadata.
+`x/metadata/cc` parses the formula result and returns the sysroot directory.
+`target.Config.Sysroot` receives that directory, not raw formula metadata.
+The exact sysroot version remains part of the ordinary resolved module graph.
 
-### Build Orchestration
+Adding the sysroot to `Options.Roots` is the only dependency injection. LLAR
+does not append it manually to every module's direct dependencies.
 
-`cmd/llar` prepares a concrete LLVM toolchain and passes it into the existing
-build entry point. Build does not call `llvm.New`.
+### Two-Phase C Target Preparation
 
-Build orders the selected built-in sysroot before modules that consume the
-target configuration. The sysroot may be restored from a local cache, restored
-from a remote cache, or built from source. Each path returns the same metadata
-needed by `crosscompile.New`.
+The composition root first prepares the LLVM toolchain:
 
-After the sysroot result is available, build prepares one `CrossCompile` value
-from:
-
-```text
-encoded target matrix
-+ prepared Toolchain
-+ resolved sysroot metadata
+```go
+llvmToolchain, err := llvm.New()
 ```
 
-Build adapts `CrossCompile.Use` to scoped `execbroker` middleware for the
-remaining formula commands. `crosscompile` returns command changes but does
-not execute commands or install middleware.
+It then creates a bootstrap C target without a sysroot:
+
+```go
+bootstrapTarget, err := target.New(target.Config{
+	Matrix:    matrixStr,
+	Toolchain: llvmToolchain.Toolchain,
+})
+```
+
+The first `Builder.Build` call builds or restores the selected sysroot formula
+using this target. The bootstrap target supplies the target triple, compiler,
+binutils, and build-system target settings required to produce the target
+sysroot. It does not inject a sysroot flag.
+
+After the result metadata is parsed, the command creates a second, complete C
+target:
+
+```go
+configuredTarget, err := target.New(target.Config{
+	Matrix:    matrixStr,
+	Toolchain: llvmToolchain.Toolchain,
+	Sysroot:   sysrootDir,
+})
+```
+
+The second `Builder.Build` call builds the full resolved module graph using the
+configured target. The sysroot formula is already present in the graph and its
+artifact was prepared by the first build, so this build restores it from the
+same cache instead of rebuilding its source.
+
+The two target values are immutable for their respective build calls. The
+`build.Target` interface does not expose sysroot preparation, build results, or
+state mutation.
+
+### Build Command Scope
+
+`build.Options.Target` accepts a prepared `build.Target`. Build adapts
+`Target.Use` to its scoped `execbroker` middleware internally:
+
+1. convert the pending command into `build.Command`;
+2. call `Target.Use`;
+3. apply the returned `build.Patch`;
+4. execute the command inside the existing formula scope.
+
+The caller never passes an `execbroker.Middleware`. A target returns command
+changes but does not execute commands or install middleware.
+
+Generated configuration belongs to the concrete C target. The composition root
+retains each concrete target for the duration of its corresponding build and
+closes it afterward.
 
 ### Formula Precedence
 
-Cross-compilation values are defaults. Formula configuration wins when it
+Automatic target values are defaults. Formula configuration wins when it
 already specifies the same fact.
 
 The following are preserved:
@@ -145,15 +199,15 @@ Absolute command paths and target-prefixed custom commands are not rewritten.
 
 ### CMake
 
-For a CMake configure command without an explicit toolchain file, LLAR passes
-a generated toolchain file through `CMAKE_TOOLCHAIN_FILE`.
+For a CMake configure command without an explicit toolchain file, `c/target`
+passes a generated file through `CMAKE_TOOLCHAIN_FILE`.
 
-The generated file contains toolchain and target facts:
+Every C target file contains the target system, processor, compiler, binutils,
+and compiler target. A configured target additionally contains its sysroot.
 
 ```cmake
 set(CMAKE_SYSTEM_NAME <target-system>)
 set(CMAKE_SYSTEM_PROCESSOR <target-processor>)
-set(CMAKE_SYSROOT <sysroot>)
 set(CMAKE_C_COMPILER <compiler>)
 set(CMAKE_CXX_COMPILER <compiler>)
 set(CMAKE_AR <archiver>)
@@ -164,28 +218,19 @@ set(CMAKE_C_COMPILER_TARGET <target-triple>)
 set(CMAKE_CXX_COMPILER_TARGET <target-triple>)
 ```
 
-A target policy can choose the platform-specific sysroot field. For example,
-a Darwin policy can use `CMAKE_OSX_SYSROOT`; its SDK and deployment values are
-separate policy decisions.
+When `target.Config.Sysroot` is non-empty, the generated file also carries the
+platform-specific sysroot and target-root lookup policy. A bootstrap target
+does not emit sysroot-dependent CMake values.
 
-Target discovery must not fall back to host development roots:
-
-```cmake
-set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
-set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
-set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
-set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
-```
-
-Formula dependency roots are owned by `CMake.Use`, not by the generated
-toolchain. `CMake.Use` records dependency roots in the environment, and CMake
-reads the current `CMAKE_FIND_ROOT_PATH` when constructing the configure
-command. This ensures that dependencies added after target preparation are
-not lost through stale copied state.
+If the formula supplies `CMAKE_TOOLCHAIN_FILE`, LLAR does not add another one.
+Formula dependency roots remain owned by `CMake.Use`, not by the generated
+target file. `CMake.Use` supplies current dependency roots when constructing
+the configure command so target preparation does not retain stale dependency
+state.
 
 ### Autotools
 
-For a generic `configure` command, LLAR supplies missing tool variables:
+For a generic `configure` command, the C target supplies missing tool variables:
 
 ```text
 CC=<compiler>
@@ -196,22 +241,17 @@ NM=<nm>
 STRIP=<strip>
 ```
 
-It adds `--host=<target-triple>` when absent and appends target/sysroot flags
-to:
-
-```text
-CFLAGS
-CXXFLAGS
-CPPFLAGS
-LDFLAGS
-```
+It adds `--host=<target-triple>` when absent and adds the target compiler flags
+to the appropriate compile and link variables. A configured target also adds
+its sysroot flags. A bootstrap target omits them.
 
 These are Autotools conventions. A project can ignore or replace them, so an
 explicit formula remains authoritative.
 
 ### pkg-config
 
-For cross commands, LLAR supplies missing pkg-config isolation:
+When the C target has a sysroot, it supplies missing target pkg-config
+isolation:
 
 ```text
 PKG_CONFIG_SYSROOT_DIR=<sysroot>
@@ -219,15 +259,18 @@ PKG_CONFIG_LIBDIR=<target pkg-config directories>
 ```
 
 `PKG_CONFIG_SYSROOT_DIR` relocates returned paths through the target sysroot.
-`PKG_CONFIG_LIBDIR` prevents lookup from falling back to the host database.
-Target dependency directories prepared through `x/pkgconfig` are included in
-the target lookup path.
+`PKG_CONFIG_LIBDIR` prevents fallback to the host database. Dependency
+directories prepared through `x/pkgconfig` remain separate inputs to the target
+lookup path.
+
+A bootstrap target without a sysroot does not inject sysroot-specific
+pkg-config values.
 
 ### Direct Commands
 
-Generic compiler names receive the prepared compiler path and missing target
-and sysroot flags. Generic binutils names receive the corresponding prepared
-tool path.
+Generic C and C++ compiler names receive the prepared compiler path and missing
+target flags. A configured target also supplies its missing sysroot flag.
+Generic binutils names receive the corresponding prepared tool path.
 
 ```text
 cc gcc clang
@@ -238,48 +281,78 @@ nm llvm-nm
 strip llvm-strip
 ```
 
-Target policies may add compiler-driver flags required by that platform.
-
 ### Failure Behavior
 
 | Condition | Result |
 |---|---|
-| Default sysroot cannot be resolved or built | Return the contextual module resolution or build error |
-| Sysroot metadata is missing or malformed | Fail before building a consumer |
-| A required prepared tool is missing | Fail while preparing the concrete toolchain |
-| Target configuration cannot be prepared | Fail before installing cross-command middleware |
-
-### Deferred Target Policy
-
-Target-specific values are added only after they are decided. Darwin remains a
-target of this design, but its SDK formula, SDK version, deployment target,
-linker projection, and validation rules are not guessed by this proposal.
-
-Adding target policy changes `crosscompile` target facts and projections; it
-does not change the `c.Toolchain` or `llvm.Toolchain` contracts.
+| Required LLVM command is unavailable | `llvm.New` returns an error |
+| Default sysroot cannot be resolved, restored, or built | Return the ordinary module or build error |
+| Sysroot result has missing or malformed metadata | Fail before creating the configured target |
+| C target configuration is invalid | `target.New` returns an error before the corresponding build |
 
 ## Module Specification
 
-### `internal/build/toolchain/c`
+### `internal/build`
 
 #### Boundary
 
 Owns:
 
-- prepared C and C++ compiler command paths;
-- prepared archiver, ranlib, nm, and strip command paths;
-- common tool facts embedded by a concrete provider.
+- module build ordering, cache use, formula execution, and command scope;
+- the language-neutral target contract;
+- adapting target patches to internal `execbroker` middleware.
 
 Does not own:
 
-- command discovery or tool installation;
-- target or sysroot selection;
-- target flags, build-system configuration, or command rewriting.
+- C or other language target policy;
+- compiler toolchain preparation;
+- libc or sysroot selection;
+- target-specific command arguments and environment values.
 
 #### API
 
 ```go
-package c
+package build
+
+type Command struct {
+	Name string
+	Args []string
+	Env  []string
+	Dir  string
+}
+
+type Patch struct {
+	Name       string
+	PrependArg []string
+	AppendArg  []string
+	Env        []string
+}
+
+type Target interface {
+	Use(Command) Patch
+}
+
+type Options struct {
+	// existing fields
+	Target Target
+}
+```
+
+There is no generic `target` package, target registry, or language dispatch in
+build. The consumer-owned `Target` interface is the complete convention.
+
+### `internal/build/c/toolchain`
+
+#### Boundary
+
+Owns prepared C and C++ compiler, archiver, ranlib, nm, and strip command paths.
+It does not discover commands, select a target, manage a sysroot, or rewrite
+commands.
+
+#### API
+
+```go
+package toolchain
 
 type Toolchain struct {
 	// internal state
@@ -302,20 +375,13 @@ func (t Toolchain) NM() string
 func (t Toolchain) Strip() string
 ```
 
-### `internal/build/toolchain/llvm`
+### `internal/build/c/toolchain/llvm`
 
 #### Boundary
 
-Owns:
-
-- preparation of LLVM commands required by the C-family contract;
-- composition of those commands into an embedded `c.Toolchain`.
-
-Does not own:
-
-- target or sysroot selection;
-- CMake, Autotools, pkg-config, or compiler flag policy;
-- command rewriting or middleware.
+Owns discovery and preparation of LLVM commands required by the C toolchain.
+It embeds the common C toolchain and does not own target selection, sysroot
+policy, build-system configuration, or command rewriting.
 
 #### API
 
@@ -323,87 +389,61 @@ Does not own:
 package llvm
 
 type Toolchain struct {
-	c.Toolchain
+	toolchain.Toolchain
 }
 
 func New() (*Toolchain, error)
 ```
 
-### `internal/build/crosscompile`
+### `internal/build/c/target`
 
 #### Boundary
 
 Owns:
 
-- built-in target and default sysroot policy lookup;
-- target triples and target-specific projection facts;
-- deriving sysroot facts from resolved C/C++ metadata;
-- generated CMake toolchain content;
-- CMake, Autotools, pkg-config, compiler, and binutils command patches.
+- supported C target facts, including compiler triples and processors;
+- fixed default C sysroot formula policy;
+- CMake, Autotools, pkg-config, compiler, and binutils target projection;
+- optional sysroot injection when `Config.Sysroot` is non-empty;
+- generated CMake target file lifetime.
 
 Does not own:
 
-- preparation or installation of a concrete compiler toolchain;
-- module loading, MVS, sysroot builds, or cache restore;
+- module loading, MVS, or calls to `Builder.Build`;
+- cache restoration or artifact storage;
+- discovery or installation of concrete toolchains;
 - command execution or middleware installation;
 - formula dependency discovery.
 
 #### API
 
 ```go
-package crosscompile
+package target
 
-type Toolchain interface {
-	CC() string
-	CXX() string
-	Archiver() string
-	Ranlib() string
-	NM() string
-	Strip() string
+type Config struct {
+	Matrix    string
+	Toolchain toolchain.Toolchain
+	Sysroot   string
 }
 
-type Command struct {
-	Name string
-	Args []string
-	Env  []string
-	Dir  string
-}
-
-type Patch struct {
-	Name       string
-	PrependArg []string
-	AppendArg  []string
-	Env        []string
-}
-
-type CrossCompile struct {
+type Target struct {
 	// internal state
 }
 
 func Sysroot(targetOS, targetArch string) (module.Version, bool)
-
-func New(
-	matrix string,
-	toolchain Toolchain,
-	sysrootMetadata string,
-) (*CrossCompile, error)
-
-func (c *CrossCompile) Use(cmd Command) Patch
+func New(config Config) (*Target, error)
+func (t *Target) Use(cmd build.Command) build.Patch
+func (t *Target) Close() error
 ```
 
-The consumer interface defines the dependency direction:
-
-```go
-var _ crosscompile.Toolchain = c.Toolchain{}
-var _ crosscompile.Toolchain = (*llvm.Toolchain)(nil)
-```
-
-`crosscompile` consumes the tool facts it needs and does not depend on the
-LLVM provider.
+`Sysroot` is a pure C target policy lookup. It performs no module loading,
+network access, cache access, or build work. `New` derives one immutable target
+configuration from its input. An empty `Config.Sysroot` creates the bootstrap
+configuration; a non-empty value creates the configuration used for consumers.
 
 ## User Stories
 
-### 1. Build With Built-In Target Policy
+### 1. Build a C Library for Another Linux Architecture
 
 A user selects a target through the existing CLI matrix flags:
 
@@ -411,90 +451,71 @@ A user selects a target through the existing CLI matrix flags:
 llar make madler/zlib@v1.3.1 --os linux --arch arm64
 ```
 
-The CLI places `os=linux` and `arch=arm64` in `Matrix.Require`. On a build host
-other than Linux ARM64, the target has built-in policy and no `libc` key, so
-the command uses the default sysroot and toolchain without requiring
-cross-compilation setup in the formula.
+On a build host other than Linux ARM64, and without a `libc` key, LLAR performs
+the following workflow:
 
-1. `cmd/llar` reads `os` and `arch` from `Matrix.Require`.
-2. It calls `crosscompile.Sysroot` and adds the returned `module.Version` to
-   ordinary module resolution.
-3. It calls `llvm.New` and passes the resulting toolchain to
-   `build.NewBuilder`.
-4. It calls `Builder.Build` with the resolved modules.
-5. Build restores or builds the selected sysroot.
-6. Build calls `crosscompile.New` with the encoded matrix, toolchain, and
-   sysroot metadata.
-7. Build calls `CrossCompile.Use` for formula commands and applies each
-   returned patch through `execbroker`.
+1. read `os` and `arch` from `Matrix.Require`;
+2. call `target.Sysroot` and add the exact result to `modules.Load.Options.Roots`;
+3. resolve the main module graph through ordinary MVS;
+4. prepare `llvm.Toolchain`;
+5. create a bootstrap C target with `target.New`;
+6. call `Builder.Build` for the selected sysroot using the bootstrap target;
+7. parse the result metadata into a sysroot directory;
+8. create a configured C target with another call to `target.New`;
+9. call `Builder.Build` for the full graph using the configured target.
 
-The cross-compilation-specific call flow is:
+The formula does not contain cross-compilation setup. Both builds use the same
+workspace and cache, so the sysroot is restored rather than rebuilt during the
+second build.
 
-```text
-crosscompile.Sysroot
-        -> modules.Load
-        -> llvm.New
-        -> build.NewBuilder
-        -> Builder.Build
-        -> crosscompile.New
-        -> CrossCompile.Use
-        -> execbroker
-```
+### 2. Reuse a Cached Sysroot
 
-### 2. Build With Formula-Selected libc
+A user runs the same target build after the sysroot was produced locally or
+downloaded into the build cache.
 
-A formula supports a libc selection through a required matrix key. The user
-selects it with the explicit matrix syntax:
+The command follows the same two-phase workflow. The first `Builder.Build`
+returns the cached sysroot metadata without running its formula build hook. The
+configured C target is created from the same metadata, so source builds and
+cache restores have identical target behavior.
+
+### 3. Build With Formula-Selected libc
+
+A formula supports libc selection through a required matrix key:
 
 ```text
 llar make <module>@<version> --os linux --arch arm64 \
   --require libc=glibc-2.13
 ```
 
-The CLI places `libc=glibc-2.13` in `Matrix.Require`. `cmd/llar` checks only
-that the key exists and does not add the built-in libc. `modules.Load` passes
-the selected matrix to the formula, which owns the libc dependency selection.
-The value is otherwise opaque to LLAR.
+Because the `libc` key exists, LLAR does not add its default sysroot formula.
+The value remains opaque to LLAR. The C target can still provide target and
+toolchain defaults without an automatic sysroot, while the formula owns libc
+selection and explicit sysroot configuration.
 
-After module resolution, `cmd/llar` prepares the same `llvm.Toolchain`, passes
-it to `build.NewBuilder`, and calls `Builder.Build`. Build uses the sysroot
-metadata selected by the formula when it calls `crosscompile.New`; no separate
-cross-compilation path is added for a custom libc.
+### 4. Preserve Explicit Formula Configuration
 
-### 3. Preserve Formula Configuration
+A formula supplies one or more target facts explicitly, such as a CMake target
+file, compiler path, target or sysroot flag, Autotools variable, or pkg-config
+environment value.
 
-A formula already configures one or more target facts explicitly. For example,
-it may supply a CMake toolchain file, compiler path, target or sysroot flag,
-Autotools variable, or pkg-config environment value.
+`build` still calls `Target.Use` for the formula command. The C target preserves
+the explicit value and supplies only missing defaults. The formula does not need
+to disable all automatic target behavior to override one setting.
 
-The user invokes the formula with the same target flags:
+### 5. Keep Native and Unknown Targets Unchanged
 
-```text
-llar make <module>@<version> --os linux --arch arm64
-```
+For a native target, the command does not prepare a `build.Target`; the existing
+single-build path remains unchanged.
 
-Build still calls `CrossCompile.Use` for each command. The returned patch keeps
-the formula's explicit values and supplies only missing target defaults. The
-formula does not need to disable cross compilation in order to override one
-setting.
+For a target without built-in policy, LLAR passes the matrix to the formula and
+does not guess a toolchain, sysroot formula, or target command policy.
 
-### 4. Add Another Target Policy
+### 6. Add Another Language Target
 
-A maintainer adds a target policy by defining its sysroot formula, compiler
-target, and build-system projection in `crosscompile`. The CLI continues to
-express the target through matrix flags, and the command and build layers keep
-the same call flow:
+A maintainer adding target behavior for another language implements
+`build.Target.Use` in that language's own module. The implementation does not
+modify `c/target`, and build does not gain a language switch or registry.
 
-```text
-crosscompile.Sysroot
-        -> modules.Load
-        -> llvm.New
-        -> build.NewBuilder
-        -> Builder.Build
-        -> crosscompile.New
-        -> CrossCompile.Use
-```
-
-The new policy does not add target-specific methods to `c.Toolchain` or
-`llvm.Toolchain`. Undecided policy values, including Darwin SDK and deployment
-selection, remain outside this user story.
+Language-specific preparation requirements are not added to the `build.Target`
+interface. The interface remains the command-target contract consumed by
+Builder.
