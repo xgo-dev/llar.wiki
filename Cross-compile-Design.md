@@ -287,12 +287,23 @@ Formulas:
 | `darwin` | `amd64` | `joseluisq/macosx-sdks@14.5` |
 | `darwin` | `arm64` | `joseluisq/macosx-sdks@14.5` |
 
-The two selection modes are:
+The two modes differ in both sysroot ownership and injection:
 
-| Matrix | Sysroot owner | Behavior |
+| | Default injection: no `libc` key | Custom injection: `libc` key exists |
 | --- | --- | --- |
-| No `libc` key | LLAR | Load and build the built-in sysroot as a hidden, independent graph before building the requested Formula. |
-| `libc` key exists | Formula | Skip the built-in sysroot, preserve the matrix value, and let the Formula resolve and inject its selected dependency through `Sysroot`. |
+| Sysroot selection | `cmd/llar` selects the built-in sysroot Formula for the target OS and architecture. | The Formula interprets the `libc` value and maps it to an ordinary dependency. The key itself does not select or inject a sysroot. |
+| Module graph | The sysroot is loaded and built as a hidden, independent graph. | The selected libc or SDK belongs to the requested Formula's normal dependency graph. |
+| Path source | The sysroot Formula publishes `--sysroot=<path>` in C metadata; `cmd/llar` parses that metadata. | The Formula obtains the dependency output with `ctx.outputDir(dep)` and decides which directory is the sysroot. `cmd/llar` does not parse the dependency's C metadata. |
+| Target preparation | `cmd/llar` passes the path to `llvm.New` and `c.NewTarget`, so the resulting `build.Target` contains the default sysroot. | `cmd/llar` creates `llvm.New` and `c.NewTarget` without a sysroot. The target contains only the selected compiler and binary-tool commands. |
+| Injection point | `c.Target` applies the prepared compiler, build-system, and `pkg-config` defaults at the command boundary. The Formula does not call `Sysroot`. | The Formula explicitly passes the path to `cmake.Sysroot` or `autotools.Sysroot`. That helper injects the path into its own CMake or Autotools build. |
+| Dependency visibility | Hidden from `Project.Deps`, build results, and artifact dependencies. | Visible as an ordinary dependency. The preserved `libc` matrix value distinguishes the artifact identity. |
+
+The two injection paths are therefore:
+
+```text
+default: sysroot metadata -> cmd/llar -> llvm.New(Sysroot) + c.NewTarget(Sysroot)
+custom:  dependency output -> Formula -> cmake.Sysroot or autotools.Sysroot
+```
 
 A default sysroot is an ordinary Formula and `module.Version`, but it is a
 hidden input owned by `cmd/llar`. The CLI loads it as the root of a separate
@@ -300,14 +311,8 @@ module graph. It does not add the sysroot to the requested Formula's MVS graph,
 `Project.Deps`, dependency build results, or artifact dependencies. The module
 loader handles two ordinary load operations and has no sysroot-specific API.
 
-The presence of `Matrix.Require["libc"]` is the convention for a
-Formula-owned libc or SDK selection. If the key exists, `cmd/llar` does not add
-the built-in sysroot Formula for that C target. LLAR does not normalize or
-interpret the value, load another sysroot graph, or inspect the custom
-dependency's metadata. The Formula resolves that dependency through its normal
-graph and passes the selected directory to its build helper's `Sysroot` method.
-
-A sysroot Formula publishes its actual directory through existing C metadata:
+In the default mode, the sysroot Formula publishes its actual directory through
+existing C metadata:
 
 ```text
 --sysroot=<absolute output path>
@@ -315,7 +320,13 @@ A sysroot Formula publishes its actual directory through existing C metadata:
 
 The path may be the Formula output root or a directory below it. The CLI reads
 the path through `x/metadata/cc`; it does not infer the path from the module
-installation directory.
+installation directory. This metadata path is used only for the hidden default
+sysroot.
+
+The presence of `Matrix.Require["libc"]` switches to the custom mode. It only
+prevents `cmd/llar` from selecting the built-in sysroot; it does not make the
+matrix value a path, add a dependency, or inject compiler flags. The Formula
+must perform those steps through its existing dependency and build-helper APIs.
 
 ### 4.3 Default Sysroot Flow: zlib For Linux arm64
 
@@ -357,11 +368,14 @@ the following steps:
      --sysroot=<glibc output directory>
    ```
 
-   `c.NewTarget` wraps the final toolchain and sysroot as the target used for
-   zlib.
+   `c.NewTarget` receives the same path. The final `build.Target` therefore owns
+   both the prepared LLVM commands and the default sysroot.
 7. `Builder.Build` runs the unchanged zlib Formula. When the Formula launches
    the source tree's `configure`, `c.Target` supplies missing values such as
-   `CC`, `CXX`, `LD`, `AR`, `RANLIB`, `NM`, and `STRIP`.
+   `CC`, `CXX`, `LD`, `AR`, `RANLIB`, `NM`, and `STRIP`. The `CC` and `CXX`
+   commands already contain `--sysroot=<glibc output directory>`. For CMake and
+   `pkg-config`, the same target supplies their sysroot lookup settings. The
+   Formula does not call `cmake.Sysroot` or `autotools.Sysroot`.
 8. zlib 1.3.1 has a custom `configure` script. The script contains `CHOST` but
    does not declare the literal `--host`, so LLAR does not append an unsupported
    `--host` option. The prepared `CC` command still makes its compile and link
@@ -382,8 +396,9 @@ validates the command and artifact path, not that fixed Formula version.
 ### 4.4 Formula-Owned Sysroot Flow: custom-libc For Linux arm64
 
 Assume `example/custom-libc@v1.0.0` must build for Linux arm64 with glibc 2.24
-instead of LLAR's built-in sysroot. Its Formula maps the selected `libc` value
-to an ordinary dependency and supplies that dependency's output to CMake:
+instead of LLAR's built-in sysroot. The `libc` key only disables default
+injection. The Formula must separately map its value to a dependency, obtain
+that dependency's output directory, and pass the directory to its build helper:
 
 ```coffee
 id "example/custom-libc"
@@ -395,8 +410,9 @@ onRequire (proj, deps) => {
 }
 
 onBuild ctx => {
+    root := ctx.outputDir(ctx.Proj.Deps[0])
     c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", ctx.outputDir)
-    c.sysroot ctx.outputDir(ctx.Proj.Deps[0])
+    c.sysroot root
     c.configure
     c.build
     c.install
@@ -428,18 +444,27 @@ steps:
    ```
 
    `c.NewTarget` projects that toolchain into the `build.Target` used for the
-   graph.
+   graph. Unlike the default mode, neither call receives the glibc output path.
 5. `Builder.Build` builds or restores the glibc dependency first, then runs the
    requested Formula after the dependency output is available. There is no
    separate sysroot build call.
 6. The Formula obtains the selected dependency directory through
-   `ctx.outputDir(ctx.Proj.Deps[0])` and passes it to `c.sysroot`.
-7. `c.configure` supplies the Formula-owned sysroot settings. `c.Target`
-   separately supplies the Linux arm64 compiler, linker, and binary tools; it
-   does not add another sysroot.
+   `ctx.outputDir(ctx.Proj.Deps[0])`. This is the custom sysroot path; it does
+   not come from `x/metadata/cc`.
+7. The Formula calls `c.sysroot(root)`. `cmake.Sysroot` turns that path into
+   `CMAKE_SYSROOT`, `CMAKE_OSX_SYSROOT`, and the CMake find-root modes before
+   `c.configure` runs. `c.Target` independently supplies the Linux arm64
+   compiler, linker, and binary tools, but does not add a sysroot.
 8. The resulting artifact is recorded with the `libc=glibc-2.24` matrix value.
    The selected glibc remains in `Project.Deps`, build results, and artifact
    dependencies because the Formula declared it as an ordinary dependency.
+
+An Autotools Formula performs the same explicit handoff with
+`a.sysroot(root)`. `autotools.Sysroot` adds the sysroot to compiler and linker
+flags and configures `pkg-config` lookup before `a.configure` runs. If the
+Formula invokes a compiler directly instead of using the CMake or Autotools
+helper, it must pass the custom sysroot argument to that command itself; the
+`libc` key does not rewrite direct commands with the custom path.
 
 This mode has no hidden second `modules.Load` and no CLI-owned sysroot build.
 The `libc` value participates in the requested artifact's matrix, the selected
