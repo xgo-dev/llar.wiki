@@ -22,8 +22,7 @@ package or language registry. Other languages can provide their own
 the C target.
 
 The built-in C policies cover Linux amd64/arm64 and Darwin amd64/arm64. Linux
-uses a fixed glibc compatibility sysroot. Darwin uses a fixed macOS SDK and
-architecture-specific deployment target.
+uses a fixed glibc compatibility sysroot. Darwin uses a fixed macOS SDK.
 
 A built-in C sysroot is an ordinary formula. Preparing it requires two builds:
 
@@ -59,25 +58,26 @@ target.require["os"]
 target.require["arch"]
 ```
 
-The structured matrix is used while selecting built-in policy. The selected
-architecture and OS form `targetMatrix` for C target preparation. The existing
-encoded full matrix remains the cache and formula input.
+The structured matrix is used while selecting built-in policy. The selected OS
+and architecture are passed to LLVM toolchain preparation and form
+`targetMatrix` for C target preparation. The existing encoded full matrix
+remains the cache and formula input.
 
 | Condition | Behavior |
 |---|---|
 | Target equals the build host | Native build; do not create an automatic target |
 | Target has no built-in policy | Pass the matrix to the formula unchanged |
-| Supported cross C target | Prepare a C target from the selected matrix and LLVM toolchain |
+| Supported cross C target | Prepare an LLVM toolchain from the selected OS and architecture, then create a C target from it |
 
 Target-specific policy is implemented by `c`, not by the module loader or
 generic build package.
 
-| Matrix | Sysroot Formula | Compiler target | Deployment target |
-|---|---|---|---|
-| `amd64-linux` | `bminor/glibc@glibc-2.17` | `x86_64-linux-gnu` | None |
-| `arm64-linux` | `bminor/glibc@glibc-2.17` | `aarch64-linux-gnu` | None |
-| `amd64-darwin` | `joseluisq/macosx-sdks@14.5` | `x86_64-apple-darwin` | macOS 10.13 |
-| `arm64-darwin` | `joseluisq/macosx-sdks@14.5` | `arm64-apple-darwin` | macOS 11.0 |
+| Matrix | Sysroot Formula | LLVM Triple |
+|---|---|---|
+| `amd64-linux` | `bminor/glibc@glibc-2.17` | `x86_64-linux-gnu` |
+| `arm64-linux` | `bminor/glibc@glibc-2.17` | `aarch64-linux-gnu` |
+| `amd64-darwin` | `joseluisq/macosx-sdks@14.5` | `x86_64-apple-macos10.13` |
+| `arm64-darwin` | `joseluisq/macosx-sdks@14.5` | `arm64-apple-macos11.0` |
 
 ### `libc` Matrix Convention
 
@@ -129,18 +129,24 @@ onBuild ctx => {
 ```
 
 `x/metadata/cc` parses the formula result and returns the sysroot directory.
-`c.Config.Sysroot` receives that directory, not raw formula metadata.
-The exact sysroot version remains part of the ordinary resolved module graph.
+`llvm.Config.Sysroot` receives that directory for compiler preparation.
+`c.Config.Sysroot` receives the same directory for build-system-native sysroot
+projection, not as raw formula metadata. The exact sysroot version remains
+part of the ordinary resolved module graph.
 
 Adding the sysroot to `Options.Roots` is the only dependency injection. LLAR
 does not append it manually to every module's direct dependencies.
 
 ### Two-Phase C Target Preparation
 
-The composition root first prepares the LLVM toolchain:
+The composition root first prepares the LLVM toolchain with the selected OS
+and architecture and no sysroot:
 
 ```go
-llvmToolchain, err := llvm.New()
+bootstrapToolchain, err := llvm.New(llvm.Config{
+	OS:   targetOS,
+	Arch: targetArch,
+})
 ```
 
 It then creates a bootstrap C target without a sysroot:
@@ -148,22 +154,27 @@ It then creates a bootstrap C target without a sysroot:
 ```go
 bootstrapTarget, err := c.NewTarget(c.Config{
 	Matrix:    targetMatrix,
-	Toolchain: llvmToolchain.Toolchain,
+	Toolchain: bootstrapToolchain.Toolchain,
 })
 ```
 
 The first `Builder.Build` call builds or restores the selected sysroot formula
-using this target. The bootstrap target supplies the target triple, compiler,
-binutils, and build-system target settings required to produce the target
-sysroot. It does not inject a sysroot flag.
+using this target. The bootstrap toolchain supplies a prepared target compiler
+and binutils without injecting a sysroot. The C target projects those prepared
+commands and the build-system target settings.
 
-After the result metadata is parsed, the command creates a second, complete C
-target:
+After the result metadata is parsed, the command creates a configured LLVM
+toolchain and a second C target:
 
 ```go
+configuredToolchain, err := llvm.New(llvm.Config{
+	OS:      targetOS,
+	Arch:    targetArch,
+	Sysroot: sysrootDir,
+})
 configuredTarget, err := c.NewTarget(c.Config{
 	Matrix:    targetMatrix,
-	Toolchain: llvmToolchain.Toolchain,
+	Toolchain: configuredToolchain.Toolchain,
 	Sysroot:   sysrootDir,
 })
 ```
@@ -214,37 +225,32 @@ Absolute command paths and target-prefixed custom commands are not rewritten.
 For a CMake configure command without an explicit toolchain file, `c`
 passes a generated file through `CMAKE_TOOLCHAIN_FILE`.
 
-Every C target file contains the target system, processor, compiler, binutils,
-and compiler target. A configured target additionally contains its sysroot.
+Every C target file contains the target system, processor, prepared compiler,
+linker, and binutils commands. A configured target
+additionally contains its build-system-native sysroot value.
 
 ```cmake
 set(CMAKE_SYSTEM_NAME <target-system>)
 set(CMAKE_SYSTEM_PROCESSOR <target-processor>)
-set(CMAKE_C_COMPILER <compiler>)
-set(CMAKE_CXX_COMPILER <compiler>)
+set(CMAKE_C_COMPILER <compiler-and-fixed-arguments>)
+set(CMAKE_CXX_COMPILER <compiler-and-fixed-arguments>)
+set(CMAKE_LINKER <linker-command>)
 set(CMAKE_AR <archiver>)
 set(CMAKE_RANLIB <ranlib>)
 set(CMAKE_NM <nm>)
 set(CMAKE_STRIP <strip>)
-set(CMAKE_C_COMPILER_TARGET <target-triple>)
-set(CMAKE_CXX_COMPILER_TARGET <target-triple>)
 ```
 
 When `c.Config.Sysroot` is non-empty, the generated file also carries the
 platform-specific sysroot and target-root lookup policy. A bootstrap target
 does not emit sysroot-dependent CMake values.
 
-Linux uses `CMAKE_SYSROOT`. Darwin uses the macOS-specific fields and selects
-LLD for compiler-driver links:
+Linux uses `CMAKE_SYSROOT`. Darwin uses the macOS-specific fields:
 
 ```cmake
 set(CMAKE_SYSTEM_NAME Darwin)
 set(CMAKE_OSX_ARCHITECTURES <x86_64-or-arm64>)
 set(CMAKE_OSX_SYSROOT <sdk>)
-set(CMAKE_OSX_DEPLOYMENT_TARGET <10.13-or-11.0>)
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
-set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")
 ```
 
 If the formula supplies `CMAKE_TOOLCHAIN_FILE`, LLAR does not add another one.
@@ -258,21 +264,22 @@ state.
 For a generic `configure` command, the C target supplies missing tool variables:
 
 ```text
-CC=<compiler>
-CXX=<compiler>
+CC=<prepared-compiler-command>
+CXX=<prepared-compiler-command>
+LD=<prepared-linker-command>
 AR=<archiver>
 RANLIB=<ranlib>
 NM=<nm>
 STRIP=<strip>
 ```
 
-It adds `--host=<target-triple>` when absent and adds the target compiler flags
-to the appropriate compile and link variables. A configured target also adds
-its sysroot flags. A bootstrap target omits them.
+It adds `--host=<autotools-host>` when absent. Target, sysroot, and compiler
+driver linker selection are already part of the prepared compiler commands.
 
-Darwin uses `-isysroot`, the architecture-specific
-`-mmacosx-version-min`, and `-fuse-ld=lld` in linker flags. Linux continues to
-use `--sysroot`.
+The prepared LLVM compiler commands use `--sysroot` for Linux. Darwin uses a
+versioned Clang triple and `-isysroot`. Both select LLD through the prepared
+compiler command. LLVM supplies `ld.lld` for Linux and `ld64.lld` for Darwin
+when a build system invokes the linker directly.
 
 These are Autotools conventions. A project can ignore or replace them, so an
 explicit formula remains authoritative.
@@ -297,13 +304,12 @@ pkg-config values.
 
 ### Direct Commands
 
-Generic C and C++ compiler names receive the prepared compiler path and missing
-target flags. A configured target also supplies its missing sysroot flag.
-Generic binutils names receive the corresponding prepared tool path.
+Generic C and C++ compiler names receive the prepared compiler command,
+including its fixed target and sysroot arguments. Generic binutils names
+receive the corresponding prepared tool path.
 
-Darwin compiler-driver link commands additionally receive `-fuse-ld=lld`.
-Compile-only commands receive target, SDK, and deployment flags without the
-linker selection flag.
+Compiler commands include the selected toolchain's compiler-driver linker
+selection. Generic linker names receive the prepared target linker command.
 
 ```text
 cc gcc clang
@@ -380,9 +386,10 @@ build. The consumer-owned `Target` interface is the complete convention.
 
 Owns:
 
-- prepared C and C++ compiler, archiver, ranlib, nm, and strip command paths;
-- supported C target facts, including compiler triples and processors;
-- Darwin deployment targets and platform-specific sysroot projection;
+- prepared C and C++ compiler and linker commands, and archiver, ranlib,
+  nm, and strip command paths;
+- supported C target facts, including CMake processors and Autotools hosts;
+- platform-specific build-system sysroot projection;
 - fixed default C sysroot formula policy;
 - CMake, Autotools, pkg-config, compiler, and binutils target projection;
 - optional sysroot injection when `Config.Sysroot` is non-empty;
@@ -406,16 +413,18 @@ type Toolchain struct {
 }
 
 func NewToolchain(
-	cc string,
-	cxx string,
+	cc []string,
+	cxx []string,
+	linker []string,
 	archiver string,
 	ranlib string,
 	nm string,
 	strip string,
 ) Toolchain
 
-func (t Toolchain) CC() string
-func (t Toolchain) CXX() string
+func (t Toolchain) CC() []string
+func (t Toolchain) CXX() []string
+func (t Toolchain) Linker() []string
 func (t Toolchain) Archiver() string
 func (t Toolchain) Ranlib() string
 func (t Toolchain) NM() string
@@ -447,9 +456,10 @@ consumers.
 
 #### Boundary
 
-Owns discovery and preparation of LLVM commands required by the C toolchain.
-It embeds the common C toolchain and does not own target selection, sysroot
-policy, build-system configuration, or command rewriting.
+Owns discovery and preparation of LLVM commands, Clang target and sysroot
+arguments, and target linker selection required by the C toolchain. It embeds the
+common C toolchain and does not own sysroot formula policy, build-system
+configuration, or command rewriting.
 
 #### API
 
@@ -460,7 +470,13 @@ type Toolchain struct {
 	c.Toolchain
 }
 
-func New() (*Toolchain, error)
+type Config struct {
+	OS      string
+	Arch    string
+	Sysroot string
+}
+
+func New(config Config) (*Toolchain, error)
 ```
 
 ## User Stories
@@ -479,12 +495,14 @@ the following workflow:
 1. read `os` and `arch` from `Matrix.Require`;
 2. call `c.Sysroot` and add the exact result to `modules.Load.Options.Roots`;
 3. resolve the main module graph through ordinary MVS;
-4. prepare `llvm.Toolchain`;
+4. prepare a bootstrap `llvm.Toolchain` with the selected OS and architecture;
 5. create a bootstrap C target with `c.NewTarget`;
 6. call `Builder.Build` for the selected sysroot using the bootstrap target;
 7. parse the result metadata into a sysroot directory;
-8. create a configured C target with another call to `c.NewTarget`;
-9. call `Builder.Build` for the full graph using the configured target.
+8. prepare another `llvm.Toolchain` with the selected OS, architecture, and
+   sysroot;
+9. create a configured C target with another call to `c.NewTarget`;
+10. call `Builder.Build` for the full graph using the configured target.
 
 The formula does not contain cross-compilation setup. Both builds use the same
 workspace and cache, so the sysroot is restored rather than rebuilt during the
@@ -501,9 +519,9 @@ llar make madler/zlib@v1.3.1 --os darwin --arch amd64
 On a build host other than Darwin amd64, LLAR selects
 `joseluisq/macosx-sdks@14.5`, builds or restores it through the same first
 `Builder.Build` call, and creates the configured C target from its metadata.
-The target supplies `x86_64-apple-darwin`, `-isysroot`, macOS 10.13 deployment
-policy, and LLD linker selection. An arm64 Darwin target instead supplies
-`arm64-apple-darwin` and macOS 11.0 deployment policy.
+The LLVM toolchain supplies `x86_64-apple-macos10.13`, `-isysroot`,
+`-fuse-ld=lld`, and `ld64.lld`. An arm64 Darwin target instead uses
+`arm64-apple-macos11.0`.
 
 The formula continues to call CMake, Autotools, or compiler commands normally.
 It does not locate an SDK or add Darwin-specific flags.
