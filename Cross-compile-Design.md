@@ -30,6 +30,15 @@ of the build service rather than an individual library, LLAR owns target
 selection and injection. Formula authors continue to describe only the
 library's normal build process.
 
+LLAR is also a multi-language package manager. Centralizing C
+cross-compilation must not turn C concepts into requirements for every
+language: another language may represent its target, runtime, and toolchain
+differently and may not use a C sysroot at all. The shared build path therefore
+accepts only the language-neutral `build.Target` contract. C, LLVM, libc, and
+sysroot semantics remain inside the C target implementation, leaving other
+languages free to provide their own target behavior without changing
+`build.Builder`.
+
 ## 2. Summary
 
 LLAR provides non-invasive C-family cross compilation. Existing Formulas keep
