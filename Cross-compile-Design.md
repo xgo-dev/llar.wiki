@@ -273,9 +273,12 @@ module graph. It does not add the sysroot to the requested Formula's MVS graph,
 `Project.Deps`, dependency build results, or artifact dependencies. The module
 loader handles two ordinary load operations and has no sysroot-specific API.
 
-Linux reserves the presence of `Matrix.Require["libc"]` as the convention for
-a Formula-owned libc selection. If the key exists, `cmd/llar` does not add the
-fixed glibc Formula. LLAR does not normalize or interpret the value.
+The presence of `Matrix.Require["libc"]` is the convention for a
+Formula-owned libc or SDK selection. If the key exists, `cmd/llar` does not add
+the built-in sysroot Formula for that C target. LLAR does not normalize or
+interpret the value, load another sysroot graph, or inspect the custom
+dependency's metadata. The Formula resolves that dependency through its normal
+graph and passes the selected directory to its build helper's `Sysroot` method.
 
 A sysroot Formula publishes its actual directory through existing C metadata:
 
@@ -289,8 +292,9 @@ installation directory.
 
 ### 4.3 Sysroot Preparation
 
-The sysroot path exists only after the sysroot Formula has been built or
-restored. Preparation therefore uses the same `Builder.Build` entrypoint twice:
+When no `libc` key exists, the default sysroot path exists only after the
+sysroot Formula has been built or restored. Preparation therefore uses the same
+`Builder.Build` entrypoint twice:
 
 1. Prepare an LLVM toolchain for the target OS and architecture without a
    sysroot.
@@ -304,6 +308,10 @@ The sysroot graph uses the normal build cache. The requested Formula graph
 receives only the prepared target containing the parsed sysroot path; it never
 receives the sysroot module or its build result. There is no separate
 cross-compilation builder and no sysroot knowledge inside `build`.
+
+When a `libc` key exists, the hidden preparation flow is absent. LLAR prepares
+only the target tool commands, and the Formula calls `Sysroot` with the output
+directory of its selected dependency.
 
 ```mermaid
 sequenceDiagram
@@ -393,6 +401,13 @@ CMAKE_STRIP
 Linux uses `CMAKE_SYSROOT`. Darwin uses `CMAKE_OSX_SYSROOT` and
 `CMAKE_OSX_ARCHITECTURES`.
 
+For a Formula-owned sysroot, `x/cmake.Sysroot(root)` sets both
+`CMAKE_SYSROOT` and `CMAKE_OSX_SYSROOT`. CMake ignores the Apple variable on
+non-Apple targets; on Apple targets it emits `-isysroot` in addition to the
+generic sysroot setting. The helper applies the same find-root modes shown
+below, so the Formula-owned path replaces the sysroot part of the generated
+target file without requiring another file.
+
 When a sysroot is active, CMake target lookup uses:
 
 ```text
@@ -428,6 +443,12 @@ Before appending `--host`, the target reads the actual configure script:
 
 The target does not inject `--build`. The Autoconf host tuple is build-system
 input and is not forwarded to Clang as its target.
+
+For a Formula-owned sysroot, `x/autotools.Sysroot(root)` adds both
+`--sysroot=<root>` and `-isysroot<root>` to `CPPFLAGS`, `CFLAGS`, `CXXFLAGS`,
+and `LDFLAGS`. It also sets the missing pkg-config sysroot values used by the
+Autotools workflow. LLAR still supplies the target compiler and tool commands;
+the Formula supplies only its selected root.
 
 #### pkg-config
 
@@ -476,7 +497,7 @@ path is required for option inspection.
 | Native target | Use the existing native build path without target injection |
 | `llar test` target differs from the host | Fail before module loading; `OnTest` must run on the target platform |
 | Unsupported cross OS/architecture | Leave the selected matrix to the Formula; do not create a built-in C target |
-| Linux matrix contains `libc` | Do not add the default glibc Formula |
+| C target matrix contains `libc` | Do not add the built-in sysroot Formula |
 | Sysroot Formula cannot be loaded or built | Return the existing load or build error |
 | Sysroot metadata has no sysroot | Fail before building consumers |
 | Required LLVM command is absent | Fail while preparing the LLVM toolchain |
@@ -666,7 +687,41 @@ Boundary:
 - Does not select or build a sysroot Formula, interpret matrix conventions,
   understand CMake or configure scripts, or depend on `build.Builder`.
 
-### 6.4 `internal/modules`
+### 6.4 `x/cmake`
+
+The CMake helper accepts a Formula-owned sysroot directory:
+
+```go
+package cmake
+
+func (c *CMake) Sysroot(root string)
+```
+
+Boundary:
+
+- Owns CMake sysroot definitions and CMake find-root modes for the supplied
+  directory.
+- Does not select or resolve the directory, inspect the target matrix, prepare
+  compiler commands, or configure pkg-config.
+
+### 6.5 `x/autotools`
+
+The Autotools helper accepts the same Formula-owned sysroot directory:
+
+```go
+package autotools
+
+func (a *AutoTools) Sysroot(root string)
+```
+
+Boundary:
+
+- Owns Autotools compiler, preprocessor, linker, and pkg-config environment for
+  the supplied directory.
+- Does not select or resolve the directory, inspect the target matrix, or
+  prepare compiler and tool commands.
+
+### 6.6 `internal/modules`
 
 The module loader resolves one requested root and its dependencies:
 
@@ -693,7 +748,7 @@ Boundary:
 - Does not know whether a separately loaded root is a libc or sysroot, parse
   build metadata, or import the C module.
 
-### 6.5 `cmd/llar/internal`
+### 6.7 `cmd/llar/internal`
 
 The command entrypoint remains the composition root:
 
@@ -840,10 +895,10 @@ sequenceDiagram
 The Formula remains unchanged. The prepared compiler command still selects the
 target, while LLAR avoids imposing an unsupported build-system option.
 
-### 7.4 Let A Formula Own libc Selection
+### 7.4 Let A Formula Own libc Or SDK Selection
 
-A Linux Formula that declares a `libc` requirement owns its libc variants.
-LLAR preserves the matrix and does not add its fixed glibc Formula.
+A C Formula that declares a `libc` requirement owns the selected libc or SDK.
+LLAR preserves the matrix and does not add its built-in sysroot Formula.
 
 ```mermaid
 sequenceDiagram
@@ -853,22 +908,28 @@ sequenceDiagram
   participant LLVM as "internal/build/c/llvm"
   participant C as "internal/build/c"
   participant Build as "internal/build"
+  participant Formula
+  participant CMake as "x/cmake"
 
-  User->>CLI: "llar make <module>@<version> --os linux --arch arm64 --require libc=<value>"
+  User->>CLI: "llar make <module>@<version> --os <os> --arch <arch> --require libc=<value>"
   CLI->>CLI: "observe Matrix.Require contains libc"
-  CLI->>CLI: "skip the fixed glibc Root"
+  CLI->>CLI: "skip the built-in sysroot Root"
   CLI->>Modules: "Load Formula with unchanged Matrix"
   Modules->>Modules: "resolve Formula-declared dependencies"
   Modules-->>CLI: "resolved graph"
-  CLI->>LLVM: "prepare Linux arm64 commands"
+  CLI->>LLVM: "prepare target commands without a sysroot"
   CLI->>C: "NewTarget(prepared Toolchain)"
   CLI->>Build: "Build Formula graph"
+  Build->>Formula: "run onBuild with resolved dependency outputs"
+  Formula->>CMake: "Sysroot(selected dependency output)"
+  CMake->>CMake: "prepare --sysroot and Apple -isysroot settings"
   Build-->>CLI: "target result"
   CLI-->>User: "module result"
 ```
 
 LLAR does not interpret `<value>` or replace the Formula's selected libc with
-the built-in default.
+the built-in default. The Formula chooses which dependency output is the
+sysroot; LLAR continues to own only the target tools.
 
 ### 7.5 Verify A Formula On Its Target Platform
 
