@@ -21,6 +21,10 @@ package or language registry. Other languages can provide their own
 `build.Target` implementation when one is needed without adding their rules to
 the C target.
 
+The built-in C policies cover Linux amd64/arm64 and Darwin amd64/arm64. Linux
+uses a fixed glibc compatibility sysroot. Darwin uses a fixed macOS SDK and
+architecture-specific deployment target.
+
 A built-in C sysroot is an ordinary formula. Preparing it requires two builds:
 
 1. build or restore the sysroot with a C target that has the target toolchain
@@ -66,9 +70,14 @@ encoded full matrix remains the cache and formula input.
 | Supported cross C target | Prepare a C target from the selected matrix and LLVM toolchain |
 
 Target-specific policy is implemented by `c`, not by the module loader or
-generic build package. Additional policies, including Darwin, use the same
-`build.Target` contract. Policy values that have not been decided are not
-defined by this proposal.
+generic build package.
+
+| Matrix | Sysroot Formula | Compiler target | Deployment target |
+|---|---|---|---|
+| `amd64-linux` | `bminor/glibc@glibc-2.17` | `x86_64-linux-gnu` | None |
+| `arm64-linux` | `bminor/glibc@glibc-2.17` | `aarch64-linux-gnu` | None |
+| `amd64-darwin` | `joseluisq/macosx-sdks@14.5` | `x86_64-apple-darwin` | macOS 10.13 |
+| `arm64-darwin` | `joseluisq/macosx-sdks@14.5` | `arm64-apple-darwin` | macOS 11.0 |
 
 ### `libc` Matrix Convention
 
@@ -82,16 +91,19 @@ target.require["libc"]
 LLAR checks only whether the key exists. It does not normalize, parse, or
 validate the value.
 
-| Condition | Default libc injection |
+| Linux target condition | Default libc injection |
 |---|---|
 | Native target | Do not inject |
-| Target without built-in C sysroot policy | Do not inject |
-| Supported cross C target with a `libc` key | Do not inject |
-| Supported cross C target without a `libc` key | Inject the fixed default libc |
+| Target architecture without built-in Linux policy | Do not inject |
+| Supported cross target with a `libc` key | Do not inject |
+| Supported cross target without a `libc` key | Inject `bminor/glibc@glibc-2.17` |
 
-When the key exists, the formula owns libc selection and explicit sysroot
-configuration. LLAR can still supply target and toolchain defaults, but it does
-not select or inject a default sysroot.
+For a Linux target, when the key exists, the formula owns libc selection and
+explicit sysroot configuration. LLAR can still supply target and toolchain
+defaults, but it does not select or inject the default glibc sysroot.
+
+This convention controls Linux libc selection only. It does not suppress the
+macOS SDK selected for a Darwin target.
 
 The key is a target requirement, not a package option. Command and service
 request parsing classify it with `os` and `arch`.
@@ -101,10 +113,10 @@ request parsing classify it with `os` and `arch`.
 `c.Sysroot` maps a supported target to an exact sysroot `module.Version`. The
 version is fixed compatibility policy and is never resolved through `latest`.
 
-For a supported cross C target without a `libc` key, the composition root adds
-the returned version to `modules.Load` through `Options.Roots`. The sysroot
-therefore participates in ordinary MVS without teaching `internal/modules`
-about libc, C targets, or sysroots.
+For supported cross Linux without a `libc` key, and for supported cross Darwin,
+the composition root adds the returned version to `modules.Load` through
+`Options.Roots`. The sysroot therefore participates in ordinary MVS without
+teaching `internal/modules` about libc, SDKs, C targets, or sysroots.
 
 The sysroot formula installs target development files and publishes C/C++
 metadata containing a parseable sysroot flag:
@@ -222,6 +234,19 @@ When `c.Config.Sysroot` is non-empty, the generated file also carries the
 platform-specific sysroot and target-root lookup policy. A bootstrap target
 does not emit sysroot-dependent CMake values.
 
+Linux uses `CMAKE_SYSROOT`. Darwin uses the macOS-specific fields and selects
+LLD for compiler-driver links:
+
+```cmake
+set(CMAKE_SYSTEM_NAME Darwin)
+set(CMAKE_OSX_ARCHITECTURES <x86_64-or-arm64>)
+set(CMAKE_OSX_SYSROOT <sdk>)
+set(CMAKE_OSX_DEPLOYMENT_TARGET <10.13-or-11.0>)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+```
+
 If the formula supplies `CMAKE_TOOLCHAIN_FILE`, LLAR does not add another one.
 Formula dependency roots remain owned by `CMake.Use`, not by the generated
 target file. `CMake.Use` supplies current dependency roots when constructing
@@ -244,6 +269,10 @@ STRIP=<strip>
 It adds `--host=<target-triple>` when absent and adds the target compiler flags
 to the appropriate compile and link variables. A configured target also adds
 its sysroot flags. A bootstrap target omits them.
+
+Darwin uses `-isysroot`, the architecture-specific
+`-mmacosx-version-min`, and `-fuse-ld=lld` in linker flags. Linux continues to
+use `--sysroot`.
 
 These are Autotools conventions. A project can ignore or replace them, so an
 explicit formula remains authoritative.
@@ -271,6 +300,10 @@ pkg-config values.
 Generic C and C++ compiler names receive the prepared compiler path and missing
 target flags. A configured target also supplies its missing sysroot flag.
 Generic binutils names receive the corresponding prepared tool path.
+
+Darwin compiler-driver link commands additionally receive `-fuse-ld=lld`.
+Compile-only commands receive target, SDK, and deployment flags without the
+linker selection flag.
 
 ```text
 cc gcc clang
@@ -349,6 +382,7 @@ Owns:
 
 - prepared C and C++ compiler, archiver, ranlib, nm, and strip command paths;
 - supported C target facts, including compiler triples and processors;
+- Darwin deployment targets and platform-specific sysroot projection;
 - fixed default C sysroot formula policy;
 - CMake, Autotools, pkg-config, compiler, and binutils target projection;
 - optional sysroot injection when `Config.Sysroot` is non-empty;
@@ -456,7 +490,25 @@ The formula does not contain cross-compilation setup. Both builds use the same
 workspace and cache, so the sysroot is restored rather than rebuilt during the
 second build.
 
-### 2. Reuse a Cached Sysroot
+### 2. Build a C Library for macOS
+
+A user selects a Darwin target through the same matrix flags:
+
+```text
+llar make madler/zlib@v1.3.1 --os darwin --arch amd64
+```
+
+On a build host other than Darwin amd64, LLAR selects
+`joseluisq/macosx-sdks@14.5`, builds or restores it through the same first
+`Builder.Build` call, and creates the configured C target from its metadata.
+The target supplies `x86_64-apple-darwin`, `-isysroot`, macOS 10.13 deployment
+policy, and LLD linker selection. An arm64 Darwin target instead supplies
+`arm64-apple-darwin` and macOS 11.0 deployment policy.
+
+The formula continues to call CMake, Autotools, or compiler commands normally.
+It does not locate an SDK or add Darwin-specific flags.
+
+### 3. Reuse a Cached Sysroot
 
 A user runs the same target build after the sysroot was produced locally or
 downloaded into the build cache.
@@ -466,7 +518,7 @@ returns the cached sysroot metadata without running its formula build hook. The
 configured C target is created from the same metadata, so source builds and
 cache restores have identical target behavior.
 
-### 3. Build With Formula-Selected libc
+### 4. Build With Formula-Selected libc
 
 A formula supports libc selection through a required matrix key:
 
@@ -480,7 +532,7 @@ The value remains opaque to LLAR. The C target can still provide target and
 toolchain defaults without an automatic sysroot, while the formula owns libc
 selection and explicit sysroot configuration.
 
-### 4. Preserve Explicit Formula Configuration
+### 5. Preserve Explicit Formula Configuration
 
 A formula supplies one or more target facts explicitly, such as a CMake target
 file, compiler path, target or sysroot flag, Autotools variable, or pkg-config
@@ -490,7 +542,7 @@ environment value.
 the explicit value and supplies only missing defaults. The formula does not need
 to disable all automatic target behavior to override one setting.
 
-### 5. Keep Native and Unknown Targets Unchanged
+### 6. Keep Native and Unknown Targets Unchanged
 
 For a native target, the command does not prepare a `build.Target`; the existing
 single-build path remains unchanged.
@@ -498,7 +550,7 @@ single-build path remains unchanged.
 For a target without built-in policy, LLAR passes the matrix to the formula and
 does not guess a toolchain, sysroot formula, or target command policy.
 
-### 6. Add Another Language Target
+### 7. Add Another Language Target
 
 A maintainer adding target behavior for another language implements
 `build.Target.Use` in that language's own module. The implementation does not
