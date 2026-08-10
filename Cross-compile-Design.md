@@ -49,11 +49,18 @@ selected OS and architecture to compiler flags.
 LLAR performs the cross-compilation work around the Formula:
 
 1. `cmd/llar` reads the selected target from `formula.Matrix`.
-2. It selects and prepares the target sysroot as an ordinary Formula.
+2. It either prepares the built-in sysroot as a hidden Formula or preserves a
+   `libc` requirement so the requested Formula can select its own sysroot.
 3. `llvm.New` prepares target-specific compiler and linker commands.
 4. `c.NewTarget` projects those commands into the C build mechanisms used by
    the Formula.
 5. `build.Builder` applies the target while the existing Formula hooks run.
+
+These are two distinct sysroot modes. Without a `libc` key, LLAR supplies the
+built-in sysroot without exposing it as a package dependency. With a `libc`
+key, LLAR does not add that default: the Formula resolves its selected libc or
+SDK through the normal dependency graph and passes the resulting directory to
+its build helper.
 
 For example, assume a Linux amd64 worker runs:
 
@@ -279,6 +286,13 @@ Formulas:
 | `linux` | `arm64` | `bminor/glibc@glibc-2.17` |
 | `darwin` | `amd64` | `joseluisq/macosx-sdks@14.5` |
 | `darwin` | `arm64` | `joseluisq/macosx-sdks@14.5` |
+
+The two selection modes are:
+
+| Matrix | Sysroot owner | Behavior |
+| --- | --- | --- |
+| No `libc` key | LLAR | Load and build the built-in sysroot as a hidden, independent graph before building the requested Formula. |
+| `libc` key exists | Formula | Skip the built-in sysroot, preserve the matrix value, and let the Formula resolve and inject its selected dependency through `Sysroot`. |
 
 A default sysroot is an ordinary Formula and `module.Version`, but it is a
 hidden input owned by `cmd/llar`. The CLI loads it as the root of a separate
@@ -919,48 +933,94 @@ The Autoconf host tuple makes the script enter cross mode. Clang receives its
 separate target and SDK arguments from `llvm.Toolchain`; `--host` is not used
 as a compiler argument.
 
-### 7.3 Let A Formula Own libc Or SDK Selection
+### 7.3 Cross-Build A CMake Formula With A Formula-Owned glibc
 
-A C Formula that declares a `libc` requirement owns the selected libc or SDK.
-LLAR preserves the matrix and does not add its built-in sysroot Formula.
+Assume `example/custom-libc@v1.0.0` must build for Linux arm64 with glibc 2.24
+instead of LLAR's built-in sysroot. Its Formula maps the selected `libc` value
+to an ordinary dependency and supplies that dependency's output to CMake:
 
-#### Resolve The Formula-Owned Sysroot
+```coffee
+id "example/custom-libc"
+
+fromVer "v1.0.0"
+
+onRequire (proj, deps) => {
+    deps.require "bminor/glibc", target.require["libc"][0]
+}
+
+onBuild ctx => {
+    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", ctx.outputDir)
+    c.sysroot ctx.outputDir(ctx.Proj.Deps[0])
+    c.configure
+    c.build
+    c.install
+}
+```
+
+The Linux amd64 worker receives this request:
+
+```text
+llar make example/custom-libc@v1.0.0 --os linux --arch arm64 \
+  --require libc=glibc-2.24
+```
+
+#### Resolve One Formula Graph
 
 ```mermaid
 sequenceDiagram
   participant User
   participant CLI as "cmd/llar"
   participant Modules as "internal/modules"
-  participant LLVM as "internal/build/c/llvm"
-  participant C as "internal/build/c"
+  participant Formula as "custom-libc Formula"
 
-  User->>CLI: "llar make <module>@<version> --os <os> --arch <arch> --require libc=<value>"
-  CLI->>CLI: "skip the built-in sysroot"
-  CLI->>Modules: "Load Formula with unchanged Matrix"
-  Modules-->>CLI: "resolved graph"
-  CLI->>LLVM: "prepare target commands without a sysroot"
-  CLI->>C: "NewTarget(prepared Toolchain)"
+  User->>CLI: "make custom-libc for arm64-linux with libc=glibc-2.24"
+  CLI->>CLI: "libc key exists; skip the built-in sysroot"
+  CLI->>Modules: "Load(custom-libc, unchanged Matrix)"
+  Modules->>Formula: "onRequire with libc=glibc-2.24"
+  Formula-->>Modules: "require bminor/glibc@glibc-2.24"
+  Modules-->>CLI: "one graph containing glibc and custom-libc"
 ```
 
-#### Build With The Selected Sysroot
+#### Prepare Target Tools And Build Dependencies
 
 ```mermaid
 sequenceDiagram
   participant CLI as "cmd/llar"
+  participant LLVM as "internal/build/c/llvm"
+  participant C as "internal/build/c"
   participant Build as "internal/build"
-  participant Formula
-  participant CMake as "x/cmake"
 
-  CLI->>Build: "Build Formula graph"
-  Build->>Formula: "run onBuild with resolved dependency outputs"
-  Formula->>CMake: "Sysroot(selected dependency output)"
-  CMake->>CMake: prepare "--sysroot" and "-isysroot" settings
-  Build-->>CLI: "target result"
+  CLI->>LLVM: "New(linux, arm64) without a sysroot"
+  LLVM-->>CLI: "target Clang and LLVM commands"
+  CLI->>C: "NewTarget(prepared toolchain)"
+  CLI->>Build: "Build(one resolved graph)"
+  Build->>Build: "build or restore glibc dependency first"
+  Build->>Build: "run custom-libc after dependency output exists"
 ```
 
-LLAR does not interpret `<value>` or replace the Formula's selected libc with
-the built-in default. The Formula chooses which dependency output is the
-sysroot; LLAR continues to own only the target tools.
+#### Inject The Formula-Owned Sysroot
+
+```mermaid
+sequenceDiagram
+  participant Build as "internal/build"
+  participant Formula as "custom-libc Formula"
+  participant Context as "formula.Context"
+  participant CMake as "x/cmake"
+
+  Build->>Formula: "run onBuild"
+  Formula->>Context: "outputDir(glibc dependency)"
+  Context-->>Formula: "selected glibc output path"
+  Formula->>CMake: "Sysroot(glibc output path)"
+  CMake->>CMake: "prepare CMake sysroot settings"
+  Formula->>CMake: "configure, build, install"
+```
+
+This mode has no hidden second `modules.Load` and no CLI-owned sysroot build.
+The `libc` value participates in the requested artifact's matrix, the selected
+glibc remains an ordinary visible dependency, and the Formula decides that its
+output is the sysroot. LLAR does not interpret `glibc-2.24`, parse that
+dependency's sysroot metadata, or replace it with the built-in default. It
+continues to own only the Linux arm64 compiler and binary-tool commands.
 
 ### 7.4 Verify A Formula On Its Target Platform
 
