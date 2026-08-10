@@ -469,6 +469,7 @@ path is required for option inspection.
 | Condition | Behavior |
 | --- | --- |
 | Native target | Use the existing native build path without target injection |
+| `llar test` target differs from the host | Fail before module loading; `OnTest` must run on the target platform |
 | Unsupported cross OS/architecture | Leave the selected matrix to the Formula; do not create a built-in C target |
 | Linux matrix contains `libc` | Do not add the default glibc Formula |
 | Sysroot Formula cannot be loaded or built | Return the existing load or build error |
@@ -509,6 +510,11 @@ llar test <formula> --os <runner-os> --arch <runner-arch>
 
 on Linux and Darwin amd64 and arm64 runners. Each runner builds the Formula for
 its own platform and executes its `onTest` consumer there.
+
+`llar test` is valid only when the selected target matches the host. If either
+the OS or architecture differs, LLAR fails before module loading. It does not
+cross-build and then skip `OnTest`, because that would report a successful test
+without running the target consumer.
 
 Each job is native to its runner; no artifact is transferred between
 platforms. Target-machine `llar test` establishes that the Formula and its
