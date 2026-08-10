@@ -55,6 +55,18 @@ LLAR performs the cross-compilation work around the Formula:
    the Formula.
 5. `build.Builder` applies the target while the existing Formula hooks run.
 
+For example, assume a Linux amd64 worker runs:
+
+```text
+llar make madler/zlib@v1.3.1 --os linux --arch arm64
+```
+
+The zlib Formula still runs its normal `configure`, `make`, and install steps.
+LLAR separately prepares the default Linux arm64 sysroot, turns the selected
+target into Clang and LLVM tool commands, and supplies those commands when
+zlib's existing build steps execute. The Formula does not contain a
+host-to-target branch.
+
 The core rule is:
 
 > Formula code describes how to build the project. LLAR supplies where the
@@ -234,17 +246,18 @@ runtime compatibility evidence.
 ### 4.1 Non-Invasive Rule
 
 Cross compilation is activated by the selected matrix, not by Formula code.
-For example, an existing CMake Formula continues to run:
+For example, the zlib Formula continues to run the source project's normal
+commands:
 
 ```text
-cmake configure
-cmake build
-cmake install
+./configure --prefix=<install directory>
+make
+make install
 ```
 
 When the selected OS or architecture differs from the host, LLAR supplies the
-target toolchain and sysroot to those same commands. The Formula does not add a
-cross-specific branch.
+target toolchain and sysroot to those same commands. CMake Formulas likewise
+continue to run configure, build, and install without a cross-specific branch.
 
 The same rule applies to configure scripts, `pkg-config`, and direct C tools.
 LLAR observes commands at the existing `execbroker` boundary and adds only the
@@ -290,59 +303,67 @@ The path may be the Formula output root or a directory below it. The CLI reads
 the path through `x/metadata/cc`; it does not infer the path from the module
 installation directory.
 
-### 4.3 Sysroot Preparation
+### 4.3 Default Sysroot Flow: zlib For Linux arm64
 
-When no `libc` key exists, the default sysroot path exists only after the
-sysroot Formula has been built or restored. Preparation therefore uses the same
-`Builder.Build` entrypoint twice:
+This example defines the default-sysroot behavior. Assume the build worker is
+Linux amd64 and the user requests Linux arm64:
 
-1. Prepare an LLVM toolchain for the target OS and architecture without a
-   sysroot.
-2. Create a bootstrap C target from that toolchain.
-3. Build or restore the selected sysroot Formula.
-4. Parse the exact sysroot path from its C metadata.
-5. Prepare the final LLVM toolchain with the parsed sysroot.
-6. Create the final C target and build the resolved Formula graph.
-
-The sysroot graph uses the normal build cache. The requested Formula graph
-receives only the prepared target containing the parsed sysroot path; it never
-receives the sysroot module or its build result. There is no separate
-cross-compilation builder and no sysroot knowledge inside `build`.
-
-When a `libc` key exists, the hidden preparation flow is absent. LLAR prepares
-only the target tool commands, and the Formula calls `Sysroot` with the output
-directory of its selected dependency.
-
-```mermaid
-sequenceDiagram
-  participant CLI as "cmd/llar"
-  participant C as "internal/build/c"
-  participant Modules as "internal/modules"
-  participant LLVM as "internal/build/c/llvm"
-  participant Build as "internal/build"
-  participant Metadata as "x/metadata/cc"
-
-  CLI->>C: "Sysroot(target OS, target arch)"
-  C-->>CLI: "module.Version"
-  CLI->>Modules: "Load(requested Formula, Matrix)"
-  Modules-->>CLI: "requested Formula graph"
-  CLI->>Modules: "Load(default sysroot, Matrix)"
-  Modules-->>CLI: "hidden sysroot graph"
-  CLI->>LLVM: "New(OS, Arch)"
-  LLVM-->>CLI: "bootstrap c.Toolchain"
-  CLI->>C: "NewTarget(bootstrap Toolchain)"
-  C-->>CLI: "bootstrap build.Target"
-  CLI->>Build: "Build(hidden sysroot graph)"
-  Build-->>CLI: "sysroot Result"
-  CLI->>Metadata: "Parse(Result.Metadata)"
-  Metadata-->>CLI: "sysroot path"
-  CLI->>LLVM: "New(OS, Arch, Sysroot)"
-  LLVM-->>CLI: "final c.Toolchain"
-  CLI->>C: "NewTarget(final Toolchain, Sysroot)"
-  C-->>CLI: "final build.Target"
-  CLI->>Build: "Build(requested Formula graph)"
-  Build-->>CLI: "target Results"
+```text
+llar make madler/zlib@v1.3.1 --os linux --arch arm64
 ```
+
+The selected matrix is `arm64-linux` and contains no `libc` key. LLAR executes
+the following steps:
+
+1. `cmd/llar` compares the matrix with the Linux amd64 host and activates cross
+   compilation.
+2. `c.Sysroot("linux", "arm64")` selects
+   `bminor/glibc@glibc-2.17`.
+3. `modules.Load` resolves the requested zlib graph. A second `modules.Load`
+   loads the default glibc as an independent root so its `fromVer` Formula is
+   selected without adding glibc to zlib's graph or artifact dependencies.
+4. `llvm.New` first prepares a bootstrap command without a sysroot:
+
+   ```text
+   <clang> --target=aarch64-linux-gnu -fuse-ld=lld
+   ```
+
+   `c.NewTarget` projects this command into a bootstrap `build.Target`.
+5. `Builder.Build` builds or restores the hidden glibc graph with that
+   bootstrap target. Its C metadata returns the actual directory:
+
+   ```text
+   --sysroot=<glibc output directory>
+   ```
+
+6. `llvm.New` prepares the final compiler command:
+
+   ```text
+   <clang> --target=aarch64-linux-gnu -fuse-ld=lld \
+     --sysroot=<glibc output directory>
+   ```
+
+   `c.NewTarget` wraps the final toolchain and sysroot as the target used for
+   zlib.
+7. `Builder.Build` runs the unchanged zlib Formula. When the Formula launches
+   the source tree's `configure`, `c.Target` supplies missing values such as
+   `CC`, `CXX`, `LD`, `AR`, `RANLIB`, `NM`, and `STRIP`.
+8. zlib 1.3.1 has a custom `configure` script. The script contains `CHOST` but
+   does not declare the literal `--host`, so LLAR does not append an unsupported
+   `--host` option. The prepared `CC` command still makes its compile and link
+   probes target Linux arm64.
+9. The resulting zlib artifact is recorded for `arm64-linux`. The hidden glibc
+   Formula does not appear in zlib's `Project.Deps`, build results, or artifact
+   dependencies.
+
+The same preparation order applies to other built-in C targets. Darwin changes
+the LLVM triple, linker, and sysroot spelling to the values in the next
+section. When the matrix contains `libc`, steps 2 through 6 are replaced by the
+Formula-owned sysroot flow described in Section 7.3.
+
+This is the proposed execution flow for the fixed glibc 2.17 Formula. The
+Linux arm64 zlib experiment in Section 3.5 used a Bootlin glibc 2.24 sysroot and
+validates the command and artifact path, not that fixed Formula version.
 
 ### 4.4 LLVM Command Preparation
 
@@ -774,10 +795,11 @@ Boundary:
 
 ## 7. User Stories
 
-### 7.1 Cross-Build A CMake Formula For Linux arm64
+### 7.1 Cross-Build zlib From Linux amd64 To Linux arm64
 
-The user runs `llar make` for Linux arm64 on another platform. The Formula uses
-its existing `x/cmake` build path and contains no cross-compilation branch.
+The user requests zlib 1.3.1 for Linux arm64 from a Linux amd64 worker. This
+story shows how the modules in this proposal are called; the Formula itself
+keeps zlib's normal build sequence.
 
 ```mermaid
 sequenceDiagram
@@ -788,42 +810,47 @@ sequenceDiagram
   participant LLVM as "internal/build/c/llvm"
   participant Build as "internal/build"
   participant Metadata as "x/metadata/cc"
-  participant CMake as "x/cmake"
+  participant Sysroot as "glibc Formula"
+  participant Zlib as "zlib Formula"
   participant Broker as "execbroker"
+  participant Configure as "zlib configure"
 
-  User->>CLI: "llar make <module>@<version> --os linux --arch arm64"
+  User->>CLI: "llar make madler/zlib@v1.3.1 --os linux --arch arm64"
   CLI->>C: "Sysroot(linux, arm64)"
   C-->>CLI: "bminor/glibc@glibc-2.17"
-  CLI->>Modules: "Load requested Formula"
-  Modules-->>CLI: "requested Formula graph"
-  CLI->>Modules: "Load default glibc separately"
+  CLI->>Modules: "Load(zlib, arm64-linux)"
+  Modules-->>CLI: "zlib graph"
+  CLI->>Modules: "Load(glibc, arm64-linux)"
   Modules-->>CLI: "hidden glibc graph"
-  CLI->>LLVM: "New(linux, arm64, no sysroot)"
-  LLVM-->>CLI: "bootstrap compiler and linker commands"
-  CLI->>C: "NewTarget(bootstrap Toolchain)"
+  CLI->>LLVM: "New(linux, arm64)"
+  LLVM-->>CLI: "Clang target command without sysroot"
+  CLI->>C: "NewTarget(bootstrap toolchain)"
   CLI->>Build: "Build(hidden glibc graph)"
+  Build->>Sysroot: "run onBuild on cache miss"
   Build-->>CLI: "sysroot Result"
   CLI->>Metadata: "Parse(Result.Metadata)"
-  Metadata-->>CLI: "sysroot path"
-  CLI->>LLVM: "New(linux, arm64, sysroot path)"
-  LLVM-->>CLI: "final compiler and linker commands"
-  CLI->>C: "NewTarget(final Toolchain, sysroot path)"
-  CLI->>Build: "Build(resolved graph with C Target)"
-  Build->>Broker: "open scoped target middleware"
-  Build->>CMake: "run existing Formula onBuild"
-  CMake->>Broker: "cmake configure"
-  Broker->>C: "Target.Use(cmake command)"
-  C-->>Broker: "append generated toolchain file"
-  Broker->>CMake: "execute target-configured CMake"
-  CMake->>Broker: "cmake build and install"
-  C-->>Broker: "no configure patch"
-  Build-->>CLI: "target build Results"
-  CLI-->>User: "module result"
+  Metadata-->>CLI: "glibc output path"
+  CLI->>LLVM: "New(linux, arm64, glibc path)"
+  LLVM-->>CLI: "final Clang and LLVM commands"
+  CLI->>C: "NewTarget(final toolchain, glibc path)"
+  CLI->>Build: "Build(zlib graph, final C Target)"
+  Build->>Zlib: "run existing onBuild"
+  Zlib->>Broker: "run source/configure"
+  Broker->>C: "Target.Use(configure command)"
+  C->>C: "inject tools; inspect --host support"
+  C-->>Broker: "tool environment; no --host"
+  Broker->>Configure: "execute for Linux arm64"
+  Configure-->>Zlib: "configured makefiles"
+  Zlib->>Broker: "run make and install"
+  Build-->>CLI: "zlib arm64 Result"
+  CLI-->>User: "zlib module result"
 ```
 
-Dependency roots accumulated by `x/cmake.Use` remain in the configure
-environment. The C target contributes target compilers, the sysroot, and find
-root modes without replacing those dependency roots.
+The two `modules.Load` calls remain independent. The first graph defines the
+requested package and its visible dependencies. The second selects the
+default glibc Formula, including its `fromVer`, but does not add glibc to zlib's
+graph. `build.Builder` is unchanged: it receives a different C target for each
+of its two ordinary `Build` calls.
 
 ### 7.2 Cross-Build An Autoconf Formula For Darwin arm64
 
@@ -870,32 +897,7 @@ The Autoconf host tuple makes the script enter cross mode. Clang receives its
 separate target and SDK arguments from `llvm.Toolchain`; `--host` is not used
 as a compiler argument.
 
-### 7.3 Cross-Build A Formula With A Custom Configure Script
-
-zlib uses a custom script that is named `configure` but does not accept the
-Autoconf `--host` option.
-
-```mermaid
-sequenceDiagram
-  participant Formula
-  participant Auto as "x/autotools"
-  participant Broker as "execbroker"
-  participant C as "c.Target"
-  participant Script as "custom configure"
-
-  Formula->>Auto: "run existing Configure call"
-  Auto->>Broker: "execute source/configure"
-  Broker->>C: "Target.Use(Command)"
-  C->>C: "add missing CC, CXX, LD, AR, RANLIB, NM, STRIP"
-  C->>C: "read script: CHOST exists, literal --host does not"
-  C-->>Broker: "Patch with tool environment only"
-  Broker->>Script: "execute without --host"
-```
-
-The Formula remains unchanged. The prepared compiler command still selects the
-target, while LLAR avoids imposing an unsupported build-system option.
-
-### 7.4 Let A Formula Own libc Or SDK Selection
+### 7.3 Let A Formula Own libc Or SDK Selection
 
 A C Formula that declares a `libc` requirement owns the selected libc or SDK.
 LLAR preserves the matrix and does not add its built-in sysroot Formula.
@@ -931,7 +933,7 @@ LLAR does not interpret `<value>` or replace the Formula's selected libc with
 the built-in default. The Formula chooses which dependency output is the
 sysroot; LLAR continues to own only the target tools.
 
-### 7.5 Verify A Formula On Its Target Platform
+### 7.4 Verify A Formula On Its Target Platform
 
 GitHub Actions verifies each Formula on the corresponding native runner. This
 is the compatibility test for the Formula and its installed consumer; it is
