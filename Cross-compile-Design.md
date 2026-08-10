@@ -371,15 +371,84 @@ the following steps:
    dependencies.
 
 The same preparation order applies to other built-in C targets. Darwin changes
-the LLVM triple, linker, and sysroot spelling to the values in the next
-section. When the matrix contains `libc`, steps 2 through 6 are replaced by the
-Formula-owned sysroot flow described in Section 7.3.
+the LLVM triple, linker, and sysroot spelling to the values in Section 4.5.
+When the matrix contains `libc`, steps 2 through 6 are replaced by the
+Formula-owned sysroot flow described in Section 4.4.
 
 This is the proposed execution flow for the fixed glibc 2.17 Formula. The
 Linux arm64 zlib experiment in Section 3.5 used a Bootlin glibc 2.24 sysroot and
 validates the command and artifact path, not that fixed Formula version.
 
-### 4.4 LLVM Command Preparation
+### 4.4 Formula-Owned Sysroot Flow: custom-libc For Linux arm64
+
+Assume `example/custom-libc@v1.0.0` must build for Linux arm64 with glibc 2.24
+instead of LLAR's built-in sysroot. Its Formula maps the selected `libc` value
+to an ordinary dependency and supplies that dependency's output to CMake:
+
+```coffee
+id "example/custom-libc"
+
+fromVer "v1.0.0"
+
+onRequire (proj, deps) => {
+    deps.require "bminor/glibc", target.require["libc"][0]
+}
+
+onBuild ctx => {
+    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", ctx.outputDir)
+    c.sysroot ctx.outputDir(ctx.Proj.Deps[0])
+    c.configure
+    c.build
+    c.install
+}
+```
+
+The Linux amd64 worker receives this request:
+
+```text
+llar make example/custom-libc@v1.0.0 --os linux --arch arm64 \
+  --require libc=glibc-2.24
+```
+
+The selected matrix contains `libc=glibc-2.24`. LLAR executes the following
+steps:
+
+1. `cmd/llar` compares the matrix with the Linux amd64 host and activates cross
+   compilation.
+2. The `libc` key is present, so `cmd/llar` does not select or load the built-in
+   glibc Formula as a hidden root.
+3. `modules.Load` resolves `example/custom-libc` with the unchanged matrix. Its
+   `onRequire` maps `glibc-2.24` to
+   `bminor/glibc@glibc-2.24`, producing one ordinary graph that contains both
+   modules.
+4. `llvm.New` prepares the target command without a sysroot:
+
+   ```text
+   <clang> --target=aarch64-linux-gnu -fuse-ld=lld
+   ```
+
+   `c.NewTarget` projects that toolchain into the `build.Target` used for the
+   graph.
+5. `Builder.Build` builds or restores the glibc dependency first, then runs the
+   requested Formula after the dependency output is available. There is no
+   separate sysroot build call.
+6. The Formula obtains the selected dependency directory through
+   `ctx.outputDir(ctx.Proj.Deps[0])` and passes it to `c.sysroot`.
+7. `c.configure` supplies the Formula-owned sysroot settings. `c.Target`
+   separately supplies the Linux arm64 compiler, linker, and binary tools; it
+   does not add another sysroot.
+8. The resulting artifact is recorded with the `libc=glibc-2.24` matrix value.
+   The selected glibc remains in `Project.Deps`, build results, and artifact
+   dependencies because the Formula declared it as an ordinary dependency.
+
+This mode has no hidden second `modules.Load` and no CLI-owned sysroot build.
+The `libc` value participates in the requested artifact's matrix, the selected
+glibc remains an ordinary visible dependency, and the Formula decides that its
+output is the sysroot. LLAR does not interpret `glibc-2.24`, parse that
+dependency's sysroot metadata, or replace it with the built-in default. It
+continues to own only the Linux arm64 compiler and binary-tool commands.
+
+### 4.5 LLVM Command Preparation
 
 `llvm.New` owns LLVM-specific target spelling, linker selection, sysroot flag
 syntax, and executable lookup:
@@ -401,7 +470,7 @@ CC = ["/usr/bin/clang", "--target=aarch64-linux-gnu", "-fuse-ld=lld", "--sysroot
 The C module consumes these commands without deriving LLVM triples, choosing
 LLD, or translating sysroot syntax.
 
-### 4.5 Command Injection
+### 4.6 Command Injection
 
 `build.Builder` converts each brokered command into `build.Command`, calls
 `Target.Use`, and applies the returned `build.Patch` within the build's existing
@@ -525,7 +594,7 @@ prepended before Formula arguments. A command containing an explicit tool path
 is not rewritten. Configure scripts are the exception because the resolved
 path is required for option inspection.
 
-### 4.6 Precedence And Failure Behavior
+### 4.7 Precedence And Failure Behavior
 
 | Condition | Behavior |
 | --- | --- |
@@ -933,96 +1002,7 @@ The Autoconf host tuple makes the script enter cross mode. Clang receives its
 separate target and SDK arguments from `llvm.Toolchain`; `--host` is not used
 as a compiler argument.
 
-### 7.3 Cross-Build A CMake Formula With A Formula-Owned glibc
-
-Assume `example/custom-libc@v1.0.0` must build for Linux arm64 with glibc 2.24
-instead of LLAR's built-in sysroot. Its Formula maps the selected `libc` value
-to an ordinary dependency and supplies that dependency's output to CMake:
-
-```coffee
-id "example/custom-libc"
-
-fromVer "v1.0.0"
-
-onRequire (proj, deps) => {
-    deps.require "bminor/glibc", target.require["libc"][0]
-}
-
-onBuild ctx => {
-    c := cmake.new(ctx.SourceDir, ctx.SourceDir+"/_build", ctx.outputDir)
-    c.sysroot ctx.outputDir(ctx.Proj.Deps[0])
-    c.configure
-    c.build
-    c.install
-}
-```
-
-The Linux amd64 worker receives this request:
-
-```text
-llar make example/custom-libc@v1.0.0 --os linux --arch arm64 \
-  --require libc=glibc-2.24
-```
-
-#### Resolve One Formula Graph
-
-```mermaid
-sequenceDiagram
-  participant User
-  participant CLI as "cmd/llar"
-  participant Modules as "internal/modules"
-  participant Formula as "custom-libc Formula"
-
-  User->>CLI: "make custom-libc for arm64-linux with libc=glibc-2.24"
-  CLI->>CLI: "libc key exists; skip the built-in sysroot"
-  CLI->>Modules: "Load(custom-libc, unchanged Matrix)"
-  Modules->>Formula: "onRequire with libc=glibc-2.24"
-  Formula-->>Modules: "require bminor/glibc@glibc-2.24"
-  Modules-->>CLI: "one graph containing glibc and custom-libc"
-```
-
-#### Prepare Target Tools And Build Dependencies
-
-```mermaid
-sequenceDiagram
-  participant CLI as "cmd/llar"
-  participant LLVM as "internal/build/c/llvm"
-  participant C as "internal/build/c"
-  participant Build as "internal/build"
-
-  CLI->>LLVM: "New(linux, arm64) without a sysroot"
-  LLVM-->>CLI: "target Clang and LLVM commands"
-  CLI->>C: "NewTarget(prepared toolchain)"
-  CLI->>Build: "Build(one resolved graph)"
-  Build->>Build: "build or restore glibc dependency first"
-  Build->>Build: "run custom-libc after dependency output exists"
-```
-
-#### Inject The Formula-Owned Sysroot
-
-```mermaid
-sequenceDiagram
-  participant Build as "internal/build"
-  participant Formula as "custom-libc Formula"
-  participant Context as "formula.Context"
-  participant CMake as "x/cmake"
-
-  Build->>Formula: "run onBuild"
-  Formula->>Context: "outputDir(glibc dependency)"
-  Context-->>Formula: "selected glibc output path"
-  Formula->>CMake: "Sysroot(glibc output path)"
-  CMake->>CMake: "prepare CMake sysroot settings"
-  Formula->>CMake: "configure, build, install"
-```
-
-This mode has no hidden second `modules.Load` and no CLI-owned sysroot build.
-The `libc` value participates in the requested artifact's matrix, the selected
-glibc remains an ordinary visible dependency, and the Formula decides that its
-output is the sysroot. LLAR does not interpret `glibc-2.24`, parse that
-dependency's sysroot metadata, or replace it with the built-in default. It
-continues to own only the Linux arm64 compiler and binary-tool commands.
-
-### 7.4 Verify A Formula On Its Target Platform
+### 7.3 Verify A Formula On Its Target Platform
 
 GitHub Actions verifies each Formula on the corresponding native runner. This
 is the compatibility test for the Formula and its installed consumer; it is
