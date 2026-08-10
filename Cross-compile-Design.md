@@ -267,10 +267,11 @@ Formulas:
 | `darwin` | `amd64` | `joseluisq/macosx-sdks@14.5` |
 | `darwin` | `arm64` | `joseluisq/macosx-sdks@14.5` |
 
-A sysroot is an ordinary Formula and `module.Version`. `cmd/llar` passes it as
-a generic `modules.Options.Roots` entry so it participates in the same MVS
-resolution as the requested Formula. The module loader does not know that the
-extra root is a sysroot.
+A default sysroot is an ordinary Formula and `module.Version`, but it is a
+hidden input owned by `cmd/llar`. The CLI loads it as the root of a separate
+module graph. It does not add the sysroot to the requested Formula's MVS graph,
+`Project.Deps`, dependency build results, or artifact dependencies. The module
+loader handles two ordinary load operations and has no sysroot-specific API.
 
 Linux reserves the presence of `Matrix.Require["libc"]` as the convention for
 a Formula-owned libc selection. If the key exists, `cmd/llar` does not add the
@@ -299,8 +300,10 @@ restored. Preparation therefore uses the same `Builder.Build` entrypoint twice:
 5. Prepare the final LLVM toolchain with the parsed sysroot.
 6. Create the final C target and build the resolved Formula graph.
 
-The second build reuses the sysroot through the normal build cache. There is no
-separate cross-compilation builder and no sysroot knowledge inside `build`.
+The sysroot graph uses the normal build cache. The requested Formula graph
+receives only the prepared target containing the parsed sysroot path; it never
+receives the sysroot module or its build result. There is no separate
+cross-compilation builder and no sysroot knowledge inside `build`.
 
 ```mermaid
 sequenceDiagram
@@ -313,13 +316,15 @@ sequenceDiagram
 
   CLI->>C: "Sysroot(target OS, target arch)"
   C-->>CLI: "module.Version"
-  CLI->>Modules: "Load(root, Matrix, Roots: [sysroot])"
-  Modules-->>CLI: "one MVS-resolved graph"
+  CLI->>Modules: "Load(requested Formula, Matrix)"
+  Modules-->>CLI: "requested Formula graph"
+  CLI->>Modules: "Load(default sysroot, Matrix)"
+  Modules-->>CLI: "hidden sysroot graph"
   CLI->>LLVM: "New(OS, Arch)"
   LLVM-->>CLI: "bootstrap c.Toolchain"
   CLI->>C: "NewTarget(bootstrap Toolchain)"
   C-->>CLI: "bootstrap build.Target"
-  CLI->>Build: "Build(sysroot)"
+  CLI->>Build: "Build(hidden sysroot graph)"
   Build-->>CLI: "sysroot Result"
   CLI->>Metadata: "Parse(Result.Metadata)"
   Metadata-->>CLI: "sysroot path"
@@ -327,7 +332,7 @@ sequenceDiagram
   LLVM-->>CLI: "final c.Toolchain"
   CLI->>C: "NewTarget(final Toolchain, Sysroot)"
   C-->>CLI: "final build.Target"
-  CLI->>Build: "Build(resolved graph)"
+  CLI->>Build: "Build(requested Formula graph)"
   Build-->>CLI: "target Results"
 ```
 
@@ -663,7 +668,7 @@ Boundary:
 
 ### 6.4 `internal/modules`
 
-The module loader accepts generic additional root requirements:
+The module loader resolves one requested root and its dependencies:
 
 ```go
 package modules
@@ -671,7 +676,6 @@ package modules
 type Options struct {
     FormulaStore repo.Store
     Matrix       formula.Matrix
-    Roots        []module.Version
 }
 
 func Load(
@@ -685,9 +689,9 @@ Boundary:
 
 - Owns Formula loading, matrix injection, dependency resolution, and version
   conflict resolution.
-- Treats `Roots` as ordinary requirements in the same MVS graph.
-- Does not know which root is a libc or sysroot, parse build metadata, or
-  import the C module.
+- Does not combine the requested Formula with LLAR's hidden default sysroot.
+- Does not know whether a separately loaded root is a libc or sysroot, parse
+  build metadata, or import the C module.
 
 ### 6.5 `cmd/llar/internal`
 
@@ -708,7 +712,8 @@ Boundary:
 - Owns native-versus-cross selection, the `libc` matrix convention, default
   sysroot composition, sysroot metadata parsing, LLVM and C target creation,
   and the order of calls to `modules.Load` and `Builder.Build`.
-- Passes only generic roots to `modules` and only `build.Target` to `build`.
+- Loads the requested Formula and hidden default sysroot as separate graphs,
+  then passes only `build.Target` to the requested Formula build.
 - Does not implement CMake, configure, `pkg-config`, compiler, or linker
   rewriting itself.
 
@@ -734,12 +739,14 @@ sequenceDiagram
   User->>CLI: "llar make <module>@<version> --os linux --arch arm64"
   CLI->>C: "Sysroot(linux, arm64)"
   C-->>CLI: "bminor/glibc@glibc-2.17"
-  CLI->>Modules: "Load Formula with sysroot Root"
-  Modules-->>CLI: "one resolved module graph"
+  CLI->>Modules: "Load requested Formula"
+  Modules-->>CLI: "requested Formula graph"
+  CLI->>Modules: "Load default glibc separately"
+  Modules-->>CLI: "hidden glibc graph"
   CLI->>LLVM: "New(linux, arm64, no sysroot)"
   LLVM-->>CLI: "bootstrap compiler and linker commands"
   CLI->>C: "NewTarget(bootstrap Toolchain)"
-  CLI->>Build: "Build(selected glibc Formula)"
+  CLI->>Build: "Build(hidden glibc graph)"
   Build-->>CLI: "sysroot Result"
   CLI->>Metadata: "Parse(Result.Metadata)"
   Metadata-->>CLI: "sysroot path"
@@ -783,7 +790,8 @@ sequenceDiagram
   User->>CLI: "llar make <module>@<version> --os darwin --arch arm64"
   CLI->>C: "Sysroot(darwin, arm64)"
   C-->>CLI: "joseluisq/macosx-sdks@14.5"
-  CLI->>Modules: "resolve Formula and SDK in one graph"
+  CLI->>Modules: "load requested Formula graph"
+  CLI->>Modules: "load hidden SDK graph separately"
   CLI->>LLVM: "prepare bootstrap commands"
   CLI->>C: "prepare bootstrap C Target"
   CLI->>Build: "build or restore SDK Formula"
