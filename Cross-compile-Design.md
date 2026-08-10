@@ -1,6 +1,32 @@
 # Cross Compilation
 
-## 1. Summary
+## 1. Motivation
+
+Cross-compiling C libraries has inherent complexity. The compiler, linker,
+target headers and libraries, build-system conventions, and runtime ABI must
+all describe the same target. Requiring every Formula author to assemble these
+inputs independently would duplicate that complexity across the package
+ecosystem.
+
+LLAR is a cloud build package manager, so it must also produce packages for
+platforms that differ from the build worker. There are two general ways to
+provide those packages:
+
+| Approach | Tradeoff |
+| --- | --- |
+| Build on a machine that matches the target | The build environment naturally matches the target, but every platform requires corresponding build capacity. Purchasing and maintaining that capacity is expensive, and machines based on specialized chips may not be deployable in a conventional data center. |
+| Cross-compile on an available build machine | The build platform no longer needs to match the target, but LLAR must correctly prepare and inject the target toolchain, sysroot, and build-system settings. |
+
+The first approach becomes increasingly expensive as LLAR supports more
+platforms, and it cannot cover target hardware that is unavailable to the
+build service. The second approach is more complex, but the complexity is
+known and technically tractable.
+
+This proposal therefore centralizes C cross-compilation inside LLAR. Formula
+authors continue to describe the library's normal build process, while LLAR
+owns target selection and injection.
+
+## 2. Summary
 
 LLAR provides non-invasive C-family cross compilation. Existing Formulas keep
 using their current CMake, configure, `pkg-config`, and direct compiler
@@ -30,12 +56,12 @@ The generic build module remains language-neutral. It receives a
 `build.Target`, applies its command patches, and does not know that the target
 represents C, LLVM, a sysroot, or cross compilation.
 
-## 2. Research And Validation
+## 3. Research And Validation
 
 The design was derived from existing package and build systems, then checked
 with Linux ELF, Darwin Mach-O, Autoconf, and real zlib experiments.
 
-### 2.1 Ecosystem Research
+### 3.1 Ecosystem Research
 
 The investigated systems place the same concepts at different boundaries:
 
@@ -67,7 +93,7 @@ sysroot as command arguments, while a GCC cross compiler normally has its
 target encoded in the compiler instance. LLVM can therefore prepare one
 explicit command for each selected target without changing Formula code.
 
-### 2.2 Linux Runtime-Linking Experiment
+### 3.2 Linux Runtime-Linking Experiment
 
 The Linux experiment used:
 
@@ -108,7 +134,7 @@ The experiment used glibc 2.27 packages. The observed symbols required only
 `GLIBC_2.17`, but that does not make the experiment equivalent to building
 against a complete glibc 2.17 sysroot.
 
-### 2.3 Darwin Runtime-Linking Experiment
+### 3.3 Darwin Runtime-Linking Experiment
 
 The Darwin experiment used:
 
@@ -142,7 +168,7 @@ This establishes the corresponding Darwin rule:
 The experiment validates command and runtime behavior. It does not define how
 a macOS SDK is acquired or distributed.
 
-### 2.4 Configure-Script Experiment
+### 3.4 Configure-Script Experiment
 
 Configure scripts do not share one universal target interface.
 
@@ -173,7 +199,7 @@ The resulting rule is based on the actual script rather than its filename:
 - `CHOST` alone does not match;
 - a Formula-provided `--host` is preserved.
 
-### 2.5 zlib End-To-End Validation
+### 3.5 zlib End-To-End Validation
 
 The complete LLAR path was exercised with an unchanged zlib 1.3.1 source tree:
 
@@ -190,9 +216,9 @@ The experiments in this section exercise C libraries. The C++ command path is
 part of the same target contract, but these results are not presented as C++
 runtime compatibility evidence.
 
-## 3. Proposed Design
+## 4. Proposed Design
 
-### 3.1 Non-Invasive Rule
+### 4.1 Non-Invasive Rule
 
 Cross compilation is activated by the selected matrix, not by Formula code.
 For example, an existing CMake Formula continues to run:
@@ -215,7 +241,7 @@ This rule assumes that the upstream build system has a cross-compilation path.
 LLAR supplies target facts but does not invent project-specific results for a
 configure-time test that requires executing a target binary.
 
-### 3.2 Target And Sysroot Selection
+### 4.2 Target And Sysroot Selection
 
 Cross compilation is active when the selected target OS or architecture
 differs from the host. Built-in C targets select these default sysroot
@@ -247,7 +273,7 @@ The path may be the Formula output root or a directory below it. The CLI reads
 the path through `x/metadata/cc`; it does not infer the path from the module
 installation directory.
 
-### 3.3 Sysroot Preparation
+### 4.3 Sysroot Preparation
 
 The sysroot path exists only after the sysroot Formula has been built or
 restored. Preparation therefore uses the same `Builder.Build` entrypoint twice:
@@ -292,7 +318,7 @@ sequenceDiagram
   Build-->>CLI: "target Results"
 ```
 
-### 3.4 LLVM Command Preparation
+### 4.4 LLVM Command Preparation
 
 `llvm.New` owns LLVM-specific target spelling, linker selection, sysroot flag
 syntax, and executable lookup:
@@ -314,7 +340,7 @@ CC = ["/usr/bin/clang", "--target=aarch64-linux-gnu", "-fuse-ld=lld", "--sysroot
 The C module consumes these commands without deriving LLVM triples, choosing
 LLD, or translating sysroot syntax.
 
-### 3.5 Command Injection
+### 4.5 Command Injection
 
 `build.Builder` converts each brokered command into `build.Command`, calls
 `Target.Use`, and applies the returned `build.Patch` within the build's existing
@@ -425,7 +451,7 @@ prepended before Formula arguments. A command containing an explicit tool path
 is not rewritten. Configure scripts are the exception because the resolved
 path is required for option inspection.
 
-### 3.6 Precedence And Failure Behavior
+### 4.6 Precedence And Failure Behavior
 
 | Condition | Behavior |
 | --- | --- |
@@ -441,9 +467,9 @@ path is required for option inspection.
 | Configure script does not declare `--host` | Do not append `--host` |
 | Formula uses an explicit C tool path | Do not rewrite that command |
 
-## 4. Detailed Considerations
+## 5. Detailed Considerations
 
-### 4.1 Runtime libc And SDK Semantics
+### 5.1 Runtime libc And SDK Semantics
 
 The sysroot is a build input, not a runtime dependency that LLAR distributes
 with every library.
@@ -459,7 +485,7 @@ system install names such as `/usr/lib/libSystem.B.dylib`.
 
 LLAR does not inject a sysroot workspace path as `RPATH` or `RUNPATH`.
 
-### 4.2 Formula Compatibility Testing
+### 5.2 Formula Compatibility Testing
 
 Formula compatibility is tested on the corresponding target machine. The
 llarhub GitHub Actions matrix runs:
@@ -485,7 +511,7 @@ The two test responsibilities remain separate:
 | Target-machine `llar test` | Verify the Formula builds and its installed result is usable on that platform |
 | Cross-compilation tests and experiments | Verify matrix selection, sysroot preparation, LLVM commands, command projection, and absence of host-path leakage |
 
-### 4.3 Build-System Coverage
+### 5.3 Build-System Coverage
 
 Target projection is checked independently for each supported command shape:
 
@@ -503,9 +529,9 @@ The runtime experiments additionally inspect ELF or Mach-O architecture,
 dynamic dependencies, symbol bindings, runtime search paths, and build
 workspace path leakage before running a target consumer.
 
-## 5. Module Specification
+## 6. Module Specification
 
-### 5.1 `internal/build`
+### 6.1 `internal/build`
 
 The build module exposes a language-neutral command transformation contract:
 
@@ -545,7 +571,7 @@ Boundary:
 - Does not accept an external command middleware; callers provide only the
   target contract.
 
-### 5.2 `internal/build/c`
+### 6.2 `internal/build/c`
 
 The C module defines prepared C-family commands and implements `build.Target`:
 
@@ -588,7 +614,7 @@ Boundary:
 - The module does not load or build Formulas, resolve LLVM executables, derive
   LLVM target arguments, execute commands, or install middleware.
 
-### 5.3 `internal/build/c/llvm`
+### 6.3 `internal/build/c/llvm`
 
 The LLVM module constructs a C toolchain from target facts:
 
@@ -616,7 +642,7 @@ Boundary:
 - Does not select or build a sysroot Formula, interpret matrix conventions,
   understand CMake or configure scripts, or depend on `build.Builder`.
 
-### 5.4 `internal/modules`
+### 6.4 `internal/modules`
 
 The module loader accepts generic additional root requirements:
 
@@ -644,7 +670,7 @@ Boundary:
 - Does not know which root is a libc or sysroot, parse build metadata, or
   import the C module.
 
-### 5.5 `cmd/llar/internal`
+### 6.5 `cmd/llar/internal`
 
 The command entrypoint remains the composition root:
 
@@ -667,9 +693,9 @@ Boundary:
 - Does not implement CMake, configure, `pkg-config`, compiler, or linker
   rewriting itself.
 
-## 6. User Stories
+## 7. User Stories
 
-### 6.1 Cross-Build A CMake Formula For Linux arm64
+### 7.1 Cross-Build A CMake Formula For Linux arm64
 
 The user runs `llar make` for Linux arm64 on another platform. The Formula uses
 its existing `x/cmake` build path and contains no cross-compilation branch.
@@ -718,7 +744,7 @@ Dependency roots accumulated by `x/cmake.Use` remain in the configure
 environment. The C target contributes target compilers, the sysroot, and find
 root modes without replacing those dependency roots.
 
-### 6.2 Cross-Build An Autoconf Formula For Darwin arm64
+### 7.2 Cross-Build An Autoconf Formula For Darwin arm64
 
 The Formula calls its existing configure helper. The actual source script
 declares `--host`, so LLAR supplies both the prepared LLVM commands and the
@@ -762,7 +788,7 @@ The Autoconf host tuple makes the script enter cross mode. Clang receives its
 separate target and SDK arguments from `llvm.Toolchain`; `--host` is not used
 as a compiler argument.
 
-### 6.3 Cross-Build A Formula With A Custom Configure Script
+### 7.3 Cross-Build A Formula With A Custom Configure Script
 
 zlib uses a custom script that is named `configure` but does not accept the
 Autoconf `--host` option.
@@ -787,7 +813,7 @@ sequenceDiagram
 The Formula remains unchanged. The prepared compiler command still selects the
 target, while LLAR avoids imposing an unsupported build-system option.
 
-### 6.4 Let A Formula Own libc Selection
+### 7.4 Let A Formula Own libc Selection
 
 A Linux Formula that declares a `libc` requirement owns its libc variants.
 LLAR preserves the matrix and does not add its fixed glibc Formula.
@@ -817,7 +843,7 @@ sequenceDiagram
 LLAR does not interpret `<value>` or replace the Formula's selected libc with
 the built-in default.
 
-### 6.5 Verify A Formula On Its Target Platform
+### 7.5 Verify A Formula On Its Target Platform
 
 GitHub Actions verifies each Formula on the corresponding native runner. This
 is the compatibility test for the Formula and its installed consumer; it is
