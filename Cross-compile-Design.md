@@ -2,29 +2,33 @@
 
 ## 1. Motivation
 
-Cross-compiling C libraries has inherent complexity. The compiler, linker,
-target headers and libraries, build-system conventions, and runtime ABI must
-all describe the same target. Requiring every Formula author to assemble these
-inputs independently would duplicate that complexity across the package
-ecosystem.
+Cross-compiling a C library is not merely changing its target architecture.
+The compiler, linker, target headers and libraries, build-system conventions,
+and runtime ABI must all describe the same target. This makes C
+cross-compilation substantially more complex than a native build.
 
-LLAR is a cloud build package manager, so it must also produce packages for
-platforms that differ from the build worker. There are two general ways to
-provide those packages:
+That complexity would not need to be handled if LLAR could always build on a
+machine matching the target. LLAR is a cloud build package manager, however,
+and must produce packages for platforms that differ from the available build
+workers. It therefore has two ways to cover a target platform:
 
 | Approach | Tradeoff |
 | --- | --- |
 | Build on a machine that matches the target | The build environment naturally matches the target, but every platform requires corresponding build capacity. Purchasing and maintaining that capacity is expensive, and machines based on specialized chips may not be deployable in a conventional data center. |
 | Cross-compile on an available build machine | The build platform no longer needs to match the target, but LLAR must correctly prepare and inject the target toolchain, sysroot, and build-system settings. |
 
-The first approach becomes increasingly expensive as LLAR supports more
-platforms, and it cannot cover target hardware that is unavailable to the
-build service. The second approach is more complex, but the complexity is
-known and technically tractable.
+Building on matching machines avoids cross-compilation complexity, but its
+cost grows with every supported platform. It also cannot cover specialized
+target hardware that cannot be deployed in the build service's data center.
+Cross-compilation removes that hardware requirement. Although it introduces
+the C-specific complexity described above, the research and experiments in
+this proposal show that the complexity is technically tractable.
 
-This proposal therefore centralizes C cross-compilation inside LLAR. Formula
-authors continue to describe the library's normal build process, while LLAR
-owns target selection and injection.
+LLAR therefore uses cross-compilation to expand platform coverage without
+requiring matching build capacity for every target. Because this is a property
+of the build service rather than an individual library, LLAR owns target
+selection and injection. Formula authors continue to describe only the
+library's normal build process.
 
 ## 2. Summary
 
