@@ -801,19 +801,14 @@ The user requests zlib 1.3.1 for Linux arm64 from a Linux amd64 worker. This
 story shows how the modules in this proposal are called; the Formula itself
 keeps zlib's normal build sequence.
 
+#### Resolve Inputs
+
 ```mermaid
 sequenceDiagram
   participant User
   participant CLI as "cmd/llar"
   participant C as "internal/build/c"
   participant Modules as "internal/modules"
-  participant LLVM as "internal/build/c/llvm"
-  participant Build as "internal/build"
-  participant Metadata as "x/metadata/cc"
-  participant Sysroot as "glibc Formula"
-  participant Zlib as "zlib Formula"
-  participant Broker as "execbroker"
-  participant Configure as "zlib configure"
 
   User->>CLI: "llar make madler/zlib@v1.3.1 --os linux --arch arm64"
   CLI->>C: "Sysroot(linux, arm64)"
@@ -822,18 +817,40 @@ sequenceDiagram
   Modules-->>CLI: "zlib graph"
   CLI->>Modules: "Load(glibc, arm64-linux)"
   Modules-->>CLI: "hidden glibc graph"
+```
+
+#### Prepare The Sysroot
+
+```mermaid
+sequenceDiagram
+  participant CLI as "cmd/llar"
+  participant LLVM as "internal/build/c/llvm"
+  participant C as "internal/build/c"
+  participant Build as "internal/build"
+  participant Metadata as "x/metadata/cc"
+
   CLI->>LLVM: "New(linux, arm64)"
-  LLVM-->>CLI: "Clang target command without sysroot"
+  LLVM-->>CLI: "bootstrap toolchain"
   CLI->>C: "NewTarget(bootstrap toolchain)"
   CLI->>Build: "Build(hidden glibc graph)"
-  Build->>Sysroot: "run onBuild on cache miss"
   Build-->>CLI: "sysroot Result"
   CLI->>Metadata: "Parse(Result.Metadata)"
   Metadata-->>CLI: "glibc output path"
   CLI->>LLVM: "New(linux, arm64, glibc path)"
   LLVM-->>CLI: "final Clang and LLVM commands"
   CLI->>C: "NewTarget(final toolchain, glibc path)"
-  CLI->>Build: "Build(zlib graph, final C Target)"
+```
+
+#### Build zlib
+
+```mermaid
+sequenceDiagram
+  participant Build as "internal/build"
+  participant Zlib as "zlib Formula"
+  participant Broker as "execbroker"
+  participant C as "internal/build/c"
+  participant Configure as "zlib configure"
+
   Build->>Zlib: "run existing onBuild"
   Zlib->>Broker: "run source/configure"
   Broker->>C: "Target.Use(configure command)"
@@ -842,8 +859,7 @@ sequenceDiagram
   Broker->>Configure: "execute for Linux arm64"
   Configure-->>Zlib: "configured makefiles"
   Zlib->>Broker: "run make and install"
-  Build-->>CLI: "zlib arm64 Result"
-  CLI-->>User: "zlib module result"
+  Zlib-->>Build: "onBuild complete"
 ```
 
 The two `modules.Load` calls remain independent. The first graph defines the
@@ -858,39 +874,45 @@ The Formula calls its existing configure helper. The actual source script
 declares `--host`, so LLAR supplies both the prepared LLVM commands and the
 Autoconf target tuple.
 
+#### Prepare The Darwin Target
+
 ```mermaid
 sequenceDiagram
-  participant User
   participant CLI as "cmd/llar"
+  participant C as "internal/build/c"
   participant Modules as "internal/modules"
   participant LLVM as "internal/build/c/llvm"
-  participant C as "internal/build/c"
+  participant Build as "internal/build"
+
+  CLI->>C: "Sysroot(darwin, arm64)"
+  C-->>CLI: "joseluisq/macosx-sdks@14.5"
+  CLI->>Modules: "Load(requested Formula)"
+  CLI->>Modules: "Load(hidden SDK)"
+  CLI->>LLVM: "New(darwin, arm64)"
+  CLI->>C: "NewTarget(bootstrap toolchain)"
+  CLI->>Build: "Build(hidden SDK graph)"
+  Build-->>CLI: "SDK sysroot metadata"
+  CLI->>LLVM: "New(darwin, arm64, SDK path)"
+  CLI->>C: "NewTarget(final toolchain, SDK path)"
+```
+
+#### Run The Autoconf Formula
+
+```mermaid
+sequenceDiagram
   participant Build as "internal/build"
   participant Auto as "x/autotools"
   participant Broker as "execbroker"
+  participant C as "internal/build/c"
 
-  User->>CLI: "llar make <module>@<version> --os darwin --arch arm64"
-  CLI->>C: "Sysroot(darwin, arm64)"
-  C-->>CLI: "joseluisq/macosx-sdks@14.5"
-  CLI->>Modules: "load requested Formula graph"
-  CLI->>Modules: "load hidden SDK graph separately"
-  CLI->>LLVM: "prepare bootstrap commands"
-  CLI->>C: "prepare bootstrap C Target"
-  CLI->>Build: "build or restore SDK Formula"
-  Build-->>CLI: "SDK sysroot metadata"
-  CLI->>LLVM: "New(darwin, arm64, SDK path)"
-  LLVM-->>CLI: "Clang and ld64.lld commands"
-  CLI->>C: "NewTarget(final Toolchain, SDK path)"
-  CLI->>Build: "Build(graph with C Target)"
-  Build->>Broker: "open scoped target middleware"
+  Build->>Auto: "run existing onBuild"
   Auto->>Broker: "run resolved source configure script"
   Broker->>C: "Target.Use(Command with Name, Args, Env, Dir)"
   C->>C: "preserve explicit values and inspect script"
   C-->>Broker: set missing tools and append "--host"
   Broker->>Auto: "execute configure in cross mode"
   Auto->>Broker: "build and install"
-  Build-->>CLI: "Darwin arm64 result"
-  CLI-->>User: "module result"
+  Auto-->>Build: "onBuild complete"
 ```
 
 The Autoconf host tuple makes the script enter cross mode. Clang receives its
@@ -902,6 +924,8 @@ as a compiler argument.
 A C Formula that declares a `libc` requirement owns the selected libc or SDK.
 LLAR preserves the matrix and does not add its built-in sysroot Formula.
 
+#### Resolve The Formula-Owned Sysroot
+
 ```mermaid
 sequenceDiagram
   participant User
@@ -909,24 +933,29 @@ sequenceDiagram
   participant Modules as "internal/modules"
   participant LLVM as "internal/build/c/llvm"
   participant C as "internal/build/c"
+
+  User->>CLI: "llar make <module>@<version> --os <os> --arch <arch> --require libc=<value>"
+  CLI->>CLI: "skip the built-in sysroot"
+  CLI->>Modules: "Load Formula with unchanged Matrix"
+  Modules-->>CLI: "resolved graph"
+  CLI->>LLVM: "prepare target commands without a sysroot"
+  CLI->>C: "NewTarget(prepared Toolchain)"
+```
+
+#### Build With The Selected Sysroot
+
+```mermaid
+sequenceDiagram
+  participant CLI as "cmd/llar"
   participant Build as "internal/build"
   participant Formula
   participant CMake as "x/cmake"
 
-  User->>CLI: "llar make <module>@<version> --os <os> --arch <arch> --require libc=<value>"
-  CLI->>CLI: "observe Matrix.Require contains libc"
-  CLI->>CLI: "skip the built-in sysroot Root"
-  CLI->>Modules: "Load Formula with unchanged Matrix"
-  Modules->>Modules: "resolve Formula-declared dependencies"
-  Modules-->>CLI: "resolved graph"
-  CLI->>LLVM: "prepare target commands without a sysroot"
-  CLI->>C: "NewTarget(prepared Toolchain)"
   CLI->>Build: "Build Formula graph"
   Build->>Formula: "run onBuild with resolved dependency outputs"
   Formula->>CMake: "Sysroot(selected dependency output)"
-  CMake->>CMake: "prepare --sysroot and Apple -isysroot settings"
+  CMake->>CMake: prepare "--sysroot" and "-isysroot" settings
   Build-->>CLI: "target result"
-  CLI-->>User: "module result"
 ```
 
 LLAR does not interpret `<value>` or replace the Formula's selected libc with
@@ -943,13 +972,10 @@ not a transfer test for an artifact produced by another runner.
 sequenceDiagram
   participant CI as "GitHub Actions target runner"
   participant CLI as "llar test"
-  participant Modules as "internal/modules"
   participant Build as "internal/build"
   participant Formula
 
   CI->>CLI: "llar test <formula> --os <runner OS> --arch <runner arch>"
-  CLI->>Modules: "load Formula and dependencies"
-  Modules-->>CLI: "resolved native graph"
   CLI->>Build: "Build(graph, RunTest: true)"
   Build->>Formula: "run onBuild on cache miss"
   Build->>Formula: "run root onTest"
